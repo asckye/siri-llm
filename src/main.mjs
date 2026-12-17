@@ -1,9 +1,10 @@
 import { secondsLeft } from "./budget.mjs";
+import { bytesToBase64, describeImage } from "./bytes.mjs";
 import { BLANK_REFINEMENTS, composeSystem, splitCompose } from "./compose.mjs";
 import { resolveConfig } from "./config.mjs";
 import { FEATURE_NAMES, identifyFeature, isEnabled } from "./features.mjs";
 import { headerOf } from "./headers.mjs";
-import { IMAGE_TOOL, canEditImages, generateImage, publishImage, sourceImages } from "./image.mjs";
+import { IMAGE_TOOL, MAX_IMAGE_BYTES, canEditImages, downloadImage, generateImage, publishImage, sourceImages } from "./image.mjs";
 import { callModel, imageRejected, toolsRejected } from "./llm.mjs";
 import { complete, log, setLogLevel } from "./log.mjs";
 import { notify } from "./notify.mjs";
@@ -57,11 +58,44 @@ function readRequest(raw, headers) {
 		log.debug("Siri 请求结构：", JSON.stringify(describeShape(body)));
 		const format = { ...detectRequest(body), feature: identifyFeature(headerOf(headers, "user-agent"), body) };
 		// 只有 Siri 的话是语音转写出来的，才需要去掉「问千问」这类唤起说法；写作工具里是打字输入的要求，视觉智能是照片
-		const messages = parseSiriRequest(body, { clean: format.feature === "chat" });
+		const messages = parseSiriRequest(body, { clean: format.feature === "chat", keepRemote: true });
 		return messages.length ? { messages, ...format } : null;
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * 若 Siri 请求中携带了 https 远程图片地址（如先上传到 OSS 的临时链接），在本地拉取并转为内联 base64，兼容仅接受 data URL 的服务商（如 Codex）。
+ * @param {{role:string,parts:object[]}[]} messages 内部消息
+ * @param {{timeout:number,policy?:string}} options 超时与策略
+ * @returns {Promise<{role:string,parts:object[]}[]>} 解析后的消息（拉取失败的远程图片会被剔除并记警告）
+ */
+async function resolveRemoteImages(messages, { timeout, policy }) {
+	if (!messages.some(m => m.parts.some(p => p.type === "remote_image"))) return messages;
+	const out = [];
+	for (const message of messages) {
+		const parts = [];
+		for (const part of message.parts) {
+			if (part.type !== "remote_image") {
+				parts.push(part);
+				continue;
+			}
+			try {
+				const bytes = await downloadImage(part.url, { timeout: Math.min(15, Math.max(5, timeout)), policy });
+				if (bytes.length > 0 && bytes.length <= MAX_IMAGE_BYTES) {
+					const info = describeImage(bytes);
+					parts.push({ type: "image", mime: info.known ? info.mime : "image/jpeg", data: bytesToBase64(bytes) });
+				} else {
+					log.warn(`远程图片为空或过大（字节 ${bytes.length}）`);
+				}
+			} catch (error) {
+				log.warn(`远程图片拉取异常：${reasonOf(error)}`);
+			}
+		}
+		if (parts.length) out.push({ ...message, parts });
+	}
+	return out;
 }
 
 /**
@@ -232,13 +266,16 @@ export async function run() {
 			recordPass(feature);
 			return finish({});
 		}
-		const { session, messages } = openSession(globalThis.$request?.url, request.messages);
 		const cfg = resolveConfig(args);
 		const started = Date.now();
+		const asked = cfg.ok && cfg.vision ? await resolveRemoteImages(request.messages, { timeout: cfg.timeout, policy: cfg.policy }) : request.messages;
+		const { session, messages } = openSession(globalThis.$request?.url, asked);
+		if (!messages.length) return finish({});
+		const photos = messages.flatMap(m => m.parts).filter(p => p.type === "image").length;
 		const outcome = cfg.ok ? await (mode === "compose" ? compose : feature === "vision" ? see : converse)(cfg, messages, started) : { ok: false, kind: "text", text: lines("还没配置好", `原因：${cfg.error}`, `处理：${FIX_HINT}`), error: cfg.error };
 		const ms = Date.now() - started;
 		const loggedModel = outcome.servedModel && outcome.servedModel !== cfg.model ? `${cfg.model} (${outcome.servedModel})` : cfg.model;
-		recordRequest({ ok: outcome.ok, kind: outcome.kind, feature, provider: cfg.provider, label: cfg.label, model: loggedModel, ms, chars: outcome.text.length, error: outcome.error });
+		recordRequest({ ok: outcome.ok, kind: outcome.kind, feature, provider: cfg.provider, label: cfg.label, model: loggedModel, ms, chars: outcome.text.length, ...(photos > 0 && { photos }), error: outcome.error });
 		log.info(`${outcome.kind === "image" ? "绘图" : ACTION[feature]} ${cfg.label ?? "-"} ${loggedModel ?? "-"} ${outcome.ok ? "成功" : `失败：${outcome.error}`} · ${ms} 毫秒 · ${outcome.text.length} 字`);
 
 		if (outcome.ok) {

@@ -29,9 +29,10 @@ import {
 import { resolveConfig } from "../src/config.mjs";
 import { buildRequest, callModel, parseResponse } from "../src/llm.mjs";
 import { listModels } from "../src/models.mjs";
-import { renderPanel } from "../src/panel.mjs";
+import { describeEntry, renderPanel } from "../src/panel.mjs";
+import { parseSiriRequest } from "../src/siri.mjs";
 import { handleApi } from "../src/web-api.mjs";
-import { argString, fakePng, joinDeltas, parseFrames, siriBody, startUpstream } from "./helpers.mjs";
+import { AGENTS, argString, fakePng, joinDeltas, parseFrames, replyBytes, siriBody, startUpstream, visionBody } from "./helpers.mjs";
 import { openPanel } from "./panel-harness.mjs";
 import { createSurge } from "./surge-env.mjs";
 
@@ -458,5 +459,127 @@ test("打包产物裸沙盒（无 Node URL / crypto / TextEncoder）：面板完
 	// 5. 日志中绝不泄露任何令牌
 	assert.ok(!logs.join("\n").includes("rt_bundle_secret") && !logs.join("\n").includes(access));
 	assert.ok(bytesToBase64(fakePng(8, 8)).length > 0);
+});
+
+test("多模态识图（Codex + Siri）：parseSiriRequest 兼容多种图片载荷，codex/responses 严格带 type:message 与 detail:auto，纯图补识图指令，远程 https 图自动转内联 base64，最近请求记录含图张数", async t => {
+	// 1. parseSiriRequest 兼容折行 base64、附加参数 data URL、input_image 字符串、image source 以及 keepRemote
+	const variants = parseSiriRequest(
+		{
+			input: [
+				{
+					type: "message",
+					message: {
+						role: "user",
+						content: [
+							{ type: "image_url", image_url: { url: "data:image/jpeg;charset=utf-8;base64,QU\r\nJD" } },
+							{ type: "input_image", image_url: "data:image/png;base64,REVG" },
+							{ type: "image", source: { type: "base64", media_type: "image/webp", data: "R0hJ" } },
+							{ type: "image_url", image_url: { url: "https://oss.example.com/shot.png" } },
+							{ type: "text", text: "嘿Siri问千问这张图里有什么" },
+						],
+					},
+				},
+			],
+		},
+		{ keepRemote: true },
+	);
+	assert.deepEqual(variants, [
+		{
+			role: "user",
+			parts: [
+				{ type: "image", mime: "image/jpeg", data: "QUJD" },
+				{ type: "image", mime: "image/png", data: "REVG" },
+				{ type: "image", mime: "image/webp", data: "R0hJ" },
+				{ type: "remote_image", url: "https://oss.example.com/shot.png" },
+				{ type: "text", text: "这张图里有什么" },
+			],
+		},
+	]);
+
+	// 2. buildRequest(codex)：显式带 type:"message" 与 detail:"auto"，纯图片轮次自动补 input_text
+	const cfg = { format: "codex", provider: "codex", baseURL: "https://chatgpt.com/backend-api/codex", model: "gpt-6.2-sol", key: "tok_1" };
+	const visionOnlyReq = JSON.parse(buildRequest(cfg, "视觉系统提示", [{ role: "user", parts: [{ type: "image", mime: "image/jpeg", data: "QUJD" }] }]).body);
+	assert.deepEqual(visionOnlyReq.input, [
+		{
+			type: "message",
+			role: "user",
+			content: [
+				{ type: "input_image", image_url: "data:image/jpeg;base64,QUJD", detail: "auto" },
+				{ type: "input_text", text: "请识别并说明这张图片。" },
+			],
+		},
+	]);
+
+	// 3. 裸沙盒端到端：视觉智能纯图片 + Siri 对话远程 https 图片拉取转内联 base64 发往 codex/responses
+	const { outputFiles } = await build({ ...bundleOptions, write: false, logLevel: "silent" });
+	const bundles = Object.fromEntries(outputFiles.map(file => [basename(file.path), file.text]));
+	const pngBytes = fakePng(16, 16);
+	const pngB64 = bytesToBase64(pngBytes);
+	const access = makeJwt({
+		exp: Math.floor(Date.now() / 1000) + 3600,
+		"https://api.openai.com/auth": { chatgpt_account_id: "acc_vision", chatgpt_plan_type: "plus" },
+	});
+	const codexInputs = [];
+	const up = await startUpstream((req, res) => {
+		const path = req.url.split("?")[0];
+		if (path === "/shot.png") return replyBytes(res, pngBytes, "image/png");
+		if (path === "/backend-api/codex/responses") {
+			codexInputs.push(req.body.input);
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.end(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "图中是一张 16x16 的测试图像。" })}\n\ndata: [DONE]\n\n`);
+			return;
+		}
+		res.writeHead(404).end();
+	});
+	t.after(() => up.close());
+
+	const env = createSurge();
+	env.store.set("SiriLLMCodexAuth", JSON.stringify({ accessToken: access, refreshToken: "rt_v", accountId: "acc_vision", expiresAt: Date.now() + 3600_000 }));
+	env.route = url => url.replace("https://chatgpt.com", up.url).replace("https://oss.example.com", up.url);
+	const runReq = ({ headers = {}, body }) => {
+		env.done.length = 0;
+		const sandbox = {
+			...env.globals,
+			console: { log: () => {} },
+			setTimeout,
+			clearTimeout,
+			$argument: argString({ Provider: "codex" }),
+			$request: { url: "https://prod-yabuli.qianwen.com/v1/sessions/responses", method: "POST", headers, body: JSON.stringify(body) },
+		};
+		vm.createContext(sandbox);
+		vm.runInContext(bundles["SiriLLM.request.js"], sandbox, { filename: "SiriLLM.request.js" });
+		return env.waitDone();
+	};
+
+	// 视觉智能（无文字纯图）
+	const vOut = await runReq({
+		headers: { "user-agent": AGENTS.vision },
+		body: visionBody([{ type: "image_url", image_url: { url: `data:image/png;base64,${pngB64}` } }]),
+	});
+	assert.equal(joinDeltas(parseFrames(vOut.response.body)).json.content, "图中是一张 16x16 的测试图像。");
+	assert.equal(codexInputs[0][0].type, "message");
+	assert.equal(codexInputs[0][0].content[0].detail, "auto");
+	assert.equal(codexInputs[0][0].content[1].type, "input_text");
+
+	// Siri 对话（远程 https 图片自动下载转 base64）
+	const rOut = await runReq({
+		headers: { "user-agent": AGENTS.chat },
+		body: siriBody([{ type: "image_url", image_url: { url: "https://oss.example.com/shot.png" } }, { type: "text", text: "问千问识别这张图" }]),
+	});
+	assert.equal(joinDeltas(parseFrames(rOut.response.body)).json.content, "图中是一张 16x16 的测试图像。");
+	assert.deepEqual(codexInputs[1], [
+		{
+			type: "message",
+			role: "user",
+			content: [
+				{ type: "input_image", image_url: `data:image/png;base64,${pngB64}`, detail: "auto" },
+				{ type: "input_text", text: "识别这张图" },
+			],
+		},
+	]);
+
+	const savedState = JSON.parse(env.store.get("SiriLLM"));
+	assert.equal(savedState.last.photos, 1);
+	assert.equal(describeEntry(savedState.last).photos, 1);
 });
 

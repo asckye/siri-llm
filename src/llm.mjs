@@ -165,6 +165,32 @@ const anthropicBlock = part => (part.type === "text" ? { type: "text", text: par
 const responsesPart = (role, part) => (part.type === "text" ? { type: role === "assistant" ? "output_text" : "input_text", text: part.text } : { type: "input_image", image_url: `data:${part.mime};base64,${part.data}` });
 
 /**
+ * 内部消息 → ChatGPT 订阅（Codex Responses）的 input 条目。
+ * 对齐 codex-rs 的 ResponseItem::Message 结构：显式带 type:"message"，图片块带 detail:"auto"；
+ * 视觉智能首次请求只有照片没有文字时补一句识图指令，避免部分推理模型忽略无文字的图片轮次；assistant 轮次绝不混入 input_image。
+ * @param {{role:string,parts:object[]}} message 内部消息
+ * @returns {{type:"message",role:string,content:object[]}} Codex input 条目
+ */
+function codexMessage(message) {
+	if (message.role === "assistant") {
+		return {
+			type: "message",
+			role: "assistant",
+			content: message.parts.filter(part => part.type === "text").map(part => ({ type: "output_text", text: part.text })),
+		};
+	}
+	const content = message.parts.map(part =>
+		part.type === "text"
+			? { type: "input_text", text: part.text }
+			: { type: "input_image", image_url: `data:${part.mime};base64,${part.data}`, detail: "auto" },
+	);
+	if (content.some(part => part.type === "input_image") && !content.some(part => part.type === "input_text")) {
+		content.push({ type: "input_text", text: "请识别并说明这张图片。" });
+	}
+	return { type: "message", role: "user", content };
+}
+
+/**
  * Azure OpenAI 的接口地址：{资源地址}/openai/deployments/{部署名}{接口}?api-version=…
  * @param {{baseURL:string,model:string,apiVersion?:string}} cfg 配置（model 填的是部署名）
  * @param {string} path 接口路径，如 /chat/completions
@@ -210,7 +236,7 @@ export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens,
 	if (cfg.format === "codex") {
 		// ChatGPT 订阅（Codex OAuth）后端强制要求 stream:true 与 store:false，且不接受 max_output_tokens
 		const codexReqHeaders = requestHeaders(cfg, { "Content-Type": "application/json", Accept: "text/event-stream" });
-		const body = { model: cfg.model, stream: true, store: false, instructions: system, input: messages.map(m => ({ role: m.role, content: m.parts.map(part => responsesPart(m.role, part)) })) };
+		const body = { model: cfg.model, stream: true, store: false, instructions: system, input: messages.map(codexMessage) };
 		setTools(body, tools, serverTools, t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters }));
 		return { url: endpoint(cfg.baseURL, "/responses"), headers: codexReqHeaders, body: JSON.stringify({ ...body, ...cfg.body }) };
 	}

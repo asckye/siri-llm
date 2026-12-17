@@ -441,7 +441,7 @@ export function client(boot) {
 	const logRow = entry => {
 		const tone = entry.pass ? "muted" : entry.ok ? "good" : "bad";
 		const name = featureName(entry.feature) + (entry.kind === "image" ? SEP + "绘图" : "");
-		const detail = entry.pass ? [entry.when, "原样交给千问"] : [entry.when, entry.seconds, entry.chars ? entry.chars + " 字" : "", entry.model];
+		const detail = entry.pass ? [entry.when, "原样交给千问"] : [entry.when, entry.seconds, entry.photos ? "含 " + entry.photos + " 张图" : "", entry.chars ? entry.chars + " 字" : "", entry.model];
 		return h(
 			"div",
 			{ class: "row log" },

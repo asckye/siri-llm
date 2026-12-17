@@ -128,6 +128,7 @@ export const describeEntry = entry => ({
 	kind: entry.kind ?? "text",
 	seconds: typeof entry.ms === "number" ? seconds(entry.ms) : "",
 	chars: entry.chars ?? 0,
+	...(entry.photos > 0 && { photos: entry.photos }),
 	label: entry.label ?? "",
 	model: entry.model ?? "",
 	error: entry.error ?? "",
