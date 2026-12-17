@@ -232,9 +232,17 @@ test("自动续期、401 强制重刷重试、codex/responses SSE 回答 + 函�
 			return;
 		}
 		if (path === "/backend-api/codex/models") {
-			assert.match(req.url, /client_version=/);
+			assert.match(req.url, /client_version=0\.178\.0/);
 			res.writeHead(200, { "content-type": "application/json" });
-			res.end(JSON.stringify({ models: [{ slug: "gpt-6.2-sol" }, { slug: "gpt-6.3-astra" }] }));
+			res.end(
+				JSON.stringify({
+					models: [
+						{ slug: "codex-auto-review", visibility: "hide" },
+						{ slug: "gpt-6.2-sol", visibility: "list" },
+						{ slug: "gpt-6.3-astra", visibility: "list" },
+					],
+				}),
+			);
 			return;
 		}
 		if (path === "/backend-api/wham/usage") {

@@ -13,8 +13,8 @@ import { log } from "./log.mjs";
 export const CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 export const CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex";
 export const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
-export const CODEX_CLIENT_VERSION = "0.120.0";
-export const CODEX_DEFAULT_MODELS = ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"];
+export const CODEX_CLIENT_VERSION = "0.178.0";
+export const CODEX_DEFAULT_MODELS = ["gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"];
 
 export const AUTH_ORIGIN = "https://auth.openai.com";
 export const OAUTH_AUTHORIZE_URL = `${AUTH_ORIGIN}/oauth/authorize`;

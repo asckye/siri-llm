@@ -6,8 +6,8 @@ import { UpstreamError, apiRoot, errorMessage, failureText, notJsonError, reques
 /** 最多返回多少个模型名（个别中转会列出上千个） */
 const MAX_MODELS = 500;
 
-/** 不是用来对话的模型：嵌入、重排、语音、审核、画图 / 视频生成。选对话模型时默认藏起来 */
-const NOT_CHAT = /embed|rerank|tts|transcribe|whisper|moderation|dall-e|gpt-image|imagen|nano-banana|gemini-[a-z0-9.-]*-image|stable-diffusion|sdxl|flux|seedream|seedance|kling|cogview|recraft|grok-imagine/i;
+/** 不是用来对话的模型：嵌入、重排、语音、审核、画图 / 视频生成、内部自动审查模型。选对话模型时默认藏起来 */
+const NOT_CHAT = /embed|rerank|tts|transcribe|whisper|moderation|auto-review|dall-e|gpt-image|imagen|nano-banana|gemini-[a-z0-9.-]*-image|stable-diffusion|sdxl|flux|seedream|seedance|kling|cogview|recraft|grok-imagine/i;
 
 /**
  * 这个模型名看起来是不是用来对话的（按名字判断，只用来整理列表，不影响能不能填）。
@@ -53,6 +53,7 @@ export function parseModels(status, body, contentType) {
 	if (json?.error) throw new UpstreamError(`上游报错：${errorMessage(JSON.stringify(json))}`);
 	const list = Array.isArray(json) ? json : (json?.data ?? json?.models);
 	const ids = (Array.isArray(list) ? list : [])
+		.filter(item => typeof item === "string" || (item?.visibility !== "hide" && item?.visibility !== "none"))
 		.map(item => (typeof item === "string" ? item : (item?.id ?? item?.slug ?? item?.name)))
 		.filter(id => typeof id === "string" && id !== "")
 		.map(id => id.replace(/^models\//, ""));
