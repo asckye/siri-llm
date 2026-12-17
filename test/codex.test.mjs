@@ -224,7 +224,7 @@ test("自动续期、401 强制重刷重试、codex/responses SSE 回答 + 函�
 					`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "来自订阅模型的" })}`,
 					`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "流式回答" })}`,
 					`data: ${JSON.stringify({ type: "response.output_text.annotation.added", annotation: { type: "url_citation", url: "https://openai.com/news", title: "OpenAI News" } })}`,
-					`data: ${JSON.stringify({ type: "response.completed", response: { output: [{ type: "message", content: [{ type: "output_text", text: "来自订阅模型的流式回答" }] }] } })}`,
+					`data: ${JSON.stringify({ type: "response.completed", response: { model: "gpt-6.2-sol-2026-12-01", output: [{ type: "message", content: [{ type: "output_text", text: "来自订阅模型的流式回答" }] }] } })}`,
 					"data: [DONE]",
 					"",
 				].join("\n\n"),
@@ -262,6 +262,7 @@ test("自动续期、401 强制重刷重试、codex/responses SSE 回答 + 函�
 
 	const cfg = resolveConfig({ Provider: "codex", MaxTokens: "2048", WebSearch: "1" });
 	assert.equal(cfg.ok, true);
+	assert.match(cfg.system, /你当前运行的具体模型型号是：ChatGPT 订阅（gpt-6\.2-sol）/);
 	assert.deepEqual(cfg.serverTools, [{ type: "web_search" }]);
 
 	const built = buildRequest(await ensureCodexConfig(cfg), "系统提示", [{ role: "user", parts: [{ type: "text", text: "今天新闻" }] }], { maxTokens: 2048, serverTools: cfg.serverTools });
@@ -269,6 +270,7 @@ test("自动续期、401 强制重刷重试、codex/responses SSE 回答 + 函�
 
 	const reply = await callModel(cfg, [{ role: "user", parts: [{ type: "text", text: "今天新闻" }] }]);
 	assert.equal(reply.text, "来自订阅模型的流式回答");
+	assert.equal(reply.servedModel, "gpt-6.2-sol-2026-12-01");
 	assert.equal(reply.annotations?.length, 1);
 	assert.equal(reply.annotations[0].url_citation.url, "https://openai.com/news");
 	assert.equal(refreshCount, 1, "未过期时不重复刷新");
@@ -333,7 +335,7 @@ test("网页设置面板（端到端假浏览器）：选 ChatGPT 订阅 → 设
 		}
 		if (path === "/backend-api/codex/responses") {
 			res.writeHead(200, { "content-type": "text/event-stream" });
-			res.end(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "pong" })}\n\ndata: [DONE]\n\n`);
+			res.end(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "pong" })}\n\ndata: ${JSON.stringify({ type: "response.completed", response: { model: "gpt-6.2-sol-2026-12-01", output: [] } })}\n\ndata: [DONE]\n\n`);
 			return;
 		}
 		res.writeHead(404).end();
@@ -361,6 +363,7 @@ test("网页设置面板（端到端假浏览器）：选 ChatGPT 订阅 → 设
 	panel.cardButton("测试连接", "发送测试").click();
 	await panel.settle();
 	assert.equal(panel.section("测试连接").querySelector(".reply").textContent, "pong");
+	assert.match(panel.section("测试连接").querySelector(".meta").textContent, /ChatGPT 订阅 · gpt-6\.2-sol → gpt-6\.2-sol-2026-12-01/);
 
 	panel.go("概览");
 	assert.equal(panel.hero().querySelector(".badge").textContent, "已就绪");
@@ -440,9 +443,13 @@ test("打包产物裸沙盒（无 Node URL / crypto / TextEncoder）：面板完
 	);
 	assert.equal(imported.codex.connected, true);
 
-	// 3. Siri 请求脚本在裸沙盒里直连 ChatGPT 订阅返回答案
-	const siriOut = await runInBareVm("SiriLLM.request.js", { url: "https://prod-yabuli.qianwen.com/v1/sessions/responses", body: siriBody([{ type: "text", text: "嘿Siri问千问你好" }]) });
-	assert.equal(joinDeltas(parseFrames(siriOut.response.body)).json.content, "来自裸沙盒订阅的回答");
+	// 3. Siri 请求脚本在裸沙盒里直连 ChatGPT 订阅返回答案（开启 ShowModel 时末尾附注模型名）
+	const siriOut = await runInBareVm("SiriLLM.request.js", {
+		url: "https://prod-yabuli.qianwen.com/v1/sessions/responses",
+		argument: argString({ Provider: "codex", ShowModel: "1" }),
+		body: siriBody([{ type: "text", text: "嘿Siri问千问你好" }]),
+	});
+	assert.equal(joinDeltas(parseFrames(siriOut.response.body)).json.content, "来自裸沙盒订阅的回答\n\n[gpt-6.2-sol]");
 
 	// 4. iOS 设置页千问账号名脚本显示「gpt-6.2-sol · Plus 剩余 80%」
 	const accOut = await runInBareVm("SiriLLM.account.js", { url: "https://oauth2-open.qianwen.com/gateway/oauth2/me", method: "GET" });

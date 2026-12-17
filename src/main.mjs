@@ -126,7 +126,7 @@ async function compose(cfg, messages, started) {
 	try {
 		const reply = await callModel(cfg, input, { system: composeSystem(cfg.composePrompt), timeout: secondsLeft(started, cfg.timeout) });
 		const { body, refinements } = splitCompose(reply.text);
-		return body ? { ok: true, kind: "text", text: body, refinements } : { ...failure(cfg, "模型没有返回内容。"), refinements: BLANK_REFINEMENTS };
+		return body ? { ok: true, kind: "text", text: body, refinements, ...(reply.servedModel && { servedModel: reply.servedModel }) } : { ...failure(cfg, "模型没有返回内容。"), refinements: BLANK_REFINEMENTS };
 	} catch (error) {
 		return { ...failure(cfg, reasonOf(error)), refinements: BLANK_REFINEMENTS };
 	}
@@ -144,7 +144,7 @@ async function see(cfg, messages, started) {
 	try {
 		const reply = await callModel(cfg, messages, { system: cfg.visionPrompt, timeout: secondsLeft(started, cfg.timeout) });
 		const text = reply.text.trim();
-		return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) } : failure(cfg, "模型没有返回内容。");
+		return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }), ...(reply.servedModel && { servedModel: reply.servedModel }) } : failure(cfg, "模型没有返回内容。");
 	} catch (error) {
 		return failure(cfg, reasonOf(error), imageHint(error));
 	}
@@ -171,7 +171,7 @@ async function converse(cfg, messages, started) {
 	const call = reply.toolCalls.find(item => item.name === IMAGE_TOOL.name);
 	if (call) return drawImage(cfg, messages, call, reply.text, left);
 	const text = reply.text.trim();
-	return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) } : fail("模型没有返回内容。");
+	return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }), ...(reply.servedModel && { servedModel: reply.servedModel }) } : fail("模型没有返回内容。");
 }
 
 /**
@@ -237,17 +237,19 @@ export async function run() {
 		const started = Date.now();
 		const outcome = cfg.ok ? await (mode === "compose" ? compose : feature === "vision" ? see : converse)(cfg, messages, started) : { ok: false, kind: "text", text: lines("还没配置好", `原因：${cfg.error}`, `处理：${FIX_HINT}`), error: cfg.error };
 		const ms = Date.now() - started;
-		recordRequest({ ok: outcome.ok, kind: outcome.kind, feature, provider: cfg.provider, label: cfg.label, model: cfg.model, ms, chars: outcome.text.length, error: outcome.error });
-		log.info(`${outcome.kind === "image" ? "绘图" : ACTION[feature]} ${cfg.label ?? "-"} ${cfg.model ?? "-"} ${outcome.ok ? "成功" : `失败：${outcome.error}`} · ${ms} 毫秒 · ${outcome.text.length} 字`);
+		const loggedModel = outcome.servedModel && outcome.servedModel !== cfg.model ? `${cfg.model} (${outcome.servedModel})` : cfg.model;
+		recordRequest({ ok: outcome.ok, kind: outcome.kind, feature, provider: cfg.provider, label: cfg.label, model: loggedModel, ms, chars: outcome.text.length, error: outcome.error });
+		log.info(`${outcome.kind === "image" ? "绘图" : ACTION[feature]} ${cfg.label ?? "-"} ${loggedModel ?? "-"} ${outcome.ok ? "成功" : `失败：${outcome.error}`} · ${ms} 毫秒 · ${outcome.text.length} 字`);
 
 		if (outcome.ok) {
-			// 模型看不见照片就不存：存了也用不上，还占着本地存储
+			// 模型看不见照片就不存：存了也用不上，还占着本地存储；存入上下文的是不带末尾角标的纯净回答
 			const talk = cfg.vision ? messages : stripImages(messages, IMAGE_GONE);
 			rememberConversation(session.id, [...talk, { role: "assistant", parts: [{ type: "text", text: outcome.text }] }]);
 		}
 
+		const shown = cfg.ok && cfg.showModel && mode !== "compose" && outcome.ok && outcome.kind === "text" ? { ...outcome, text: `${outcome.text}\n\n[${outcome.servedModel || cfg.model}]` } : outcome;
 		const continueUrl = cfg.site || FALLBACK_SITE;
-		const body = buildBody({ mode, feature, contentKey, outcome, messages, continueUrl, session });
+		const body = buildBody({ mode, feature, contentKey, outcome: shown, messages, continueUrl, session });
 		finish({ response: { status: 200, headers: SSE_HEADERS, body } });
 	} catch (error) {
 		log.error(reasonOf(error));

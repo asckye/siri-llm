@@ -373,15 +373,24 @@ function extractAnswer(json) {
 	};
 }
 
+/** 从响应 JSON（含 Responses / Anthropic 流式事件）中提取服务端真实执行的底层模型快照 ID */
+function extractServedModel(json) {
+	for (const candidate of [json?.model, json?.response?.model, json?.message?.model]) {
+		if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+	}
+	return "";
+}
+
 /**
- * 回答和工具调用之外，再带上网址引用（没有引用就不带 annotations）。
+ * 回答和工具调用之外，再带上网址引用与服务端回传的实际模型名（没有就不带）。
  * @param {object} json 解析后的响应
- * @returns {{text:string,toolCalls:{name:string,arguments:object}[],annotations?:object[]}} 回答、工具调用和引用
+ * @returns {{text:string,toolCalls:{name:string,arguments:object}[],annotations?:object[],servedModel?:string}} 回答、工具调用、引用和真实模型名
  */
 function extractReply(json) {
 	const reply = extractAnswer(json);
 	const annotations = extractAnnotations(json);
-	return annotations.length > 0 ? { ...reply, annotations } : reply;
+	const servedModel = extractServedModel(json);
+	return { ...reply, ...(annotations.length > 0 && { annotations }), ...(servedModel && { servedModel }) };
 }
 
 /**
@@ -412,6 +421,7 @@ function parseReplyBody(body, status, contentType) {
 		const toolCalls = [];
 		const seenCalls = new Set();
 		let completedText = "";
+		let servedModel = "";
 		const pushCall = item => {
 			if (item?.type !== "function_call" || !item.name) return;
 			const id = item.call_id || item.id || `${item.name}:${item.arguments ?? ""}`;
@@ -427,6 +437,7 @@ function parseReplyBody(body, status, contentType) {
 			.map(data => {
 				const chunk = JSON.parse(data);
 				extractAnnotations(chunk, annotations, seen);
+				servedModel = extractServedModel(chunk) || servedModel;
 				if (chunk?.type === "response.output_item.done") pushCall(chunk.item);
 				if ((chunk?.type === "response.completed" || chunk?.type === "response.done") && Array.isArray(chunk.response?.output)) {
 					for (const item of chunk.response.output) pushCall(item);
@@ -435,7 +446,7 @@ function parseReplyBody(body, status, contentType) {
 				return extractAnswer(chunk).text;
 			})
 			.join("");
-		return { text: text || completedText, toolCalls, ...(annotations.length > 0 && { annotations }) };
+		return { text: text || completedText, toolCalls, ...(annotations.length > 0 && { annotations }), ...(servedModel && { servedModel }) };
 	}
 	let json;
 	try {

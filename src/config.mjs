@@ -242,17 +242,20 @@ export function resolveConfig(args) {
 	const search = text("WebSearch") === "1" ? resolveServerTools(base) : null;
 	const image = search?.exclusive ? null : resolveImage(args);
 	const maxTokens = Number.parseInt(text("MaxTokens"), 10);
+	const showModel = text("ShowModel") === "1";
+	const identity = base.provider === "codex" || showModel ? `\n你当前运行的具体模型型号是：${base.label}（${base.model}）。当用户询问你是什么模型或具体版本时，请如实回答该型号。` : "";
 	return {
 		...base,
 		...(search && { serverTools: search.tools }),
 		maxTokens: maxTokens > 0 ? maxTokens : undefined,
 		timeout: Math.min(TIMEOUT.max, Math.max(TIMEOUT.min, Number.parseInt(text("Timeout"), 10) || TIMEOUT.default)),
 		policy: text("Policy") || undefined,
-		system: text("SystemPrompt") || defaultSystemPrompt(image?.ok === true),
+		system: text("SystemPrompt") || `${defaultSystemPrompt(image?.ok === true)}${identity}`,
 		composePrompt: text("ComposePrompt") || DEFAULT_COMPOSE_PROMPT,
 		visionPrompt: text("VisionPrompt") || DEFAULT_VISION_PROMPT,
 		image,
 		accountText: text("AccountText") || DEFAULT_ACCOUNT_TEXT,
+		showModel,
 	};
 }
 

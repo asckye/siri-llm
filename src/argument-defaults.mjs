@@ -28,6 +28,7 @@ export const ARGUMENT_DEFAULTS = [
 	{ name: "Timeout", value: "60" },
 	{ name: "Policy", value: "" },
 	{ name: "AccountText", value: DEFAULT_ACCOUNT_TEXT },
+	{ name: "ShowModel", value: "0" },
 	{ name: "EnableChat", value: "1" },
 	{ name: "EnableCompose", value: "1" },
 	{ name: "EnableVision", value: "1" },

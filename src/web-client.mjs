@@ -375,9 +375,12 @@ export function client(boot) {
 	/** 一类请求在界面上用的图标 */
 	const FEATURE_ICON = { chat: "message", compose: "pen", vision: "eye", account: "user" };
 
-	/** 测试结果（概览和模型页共用） */
+	/** 测试结果（概览和模型页共用；若服务端返回了底层真实模型快照 ID 一并标出） */
 	const testResultRow = result => {
-		const meta = [result.ok ? "成功" : "失败", result.ms === undefined ? "" : seconds(result.ms), result.sources ? result.sources + " 条来源" : "", result.label ? result.label + SEP + result.model : ""].filter(Boolean).join(SEP);
+		const modelTag = result.label
+			? result.label + SEP + result.model + (result.servedModel ? (result.servedModel === result.model ? "（服务端已确认）" : " → " + result.servedModel) : "")
+			: "";
+		const meta = [result.ok ? "成功" : "失败", result.ms === undefined ? "" : seconds(result.ms), result.sources ? result.sources + " 条来源" : "", modelTag].filter(Boolean).join(SEP);
 		return resultRow({ ok: result.ok, meta, body: result.ok ? result.reply || "（模型没有返回内容）" : result.error });
 	};
 
@@ -856,11 +859,20 @@ export function client(boot) {
 			["DEBUG", "调试"],
 			["ALL", "全部"],
 		].map(([value, text]) => ({ value, label: text }));
+		const showModelOn = val("ShowModel") === "1";
 		const rows = [
 			textRow({ title: "最多等待（秒）", name: "Timeout", placeholder: String(view.limits.timeout.default), numeric: true }),
 			textRow({ title: "回答长度上限", name: "MaxTokens", placeholder: "不限制", numeric: true }),
 			textRow({ title: "请求策略", name: "Policy", placeholder: "自动" }),
 			textRow({ title: "账号名", name: "AccountText", placeholder: "{model} · {balance}" }),
+			row(
+				label("回答显示模型"),
+				grow(),
+				switchControl(showModelOn, "回答显示模型", next => {
+					edit("ShowModel", next ? "1" : "0");
+					renderOne("general");
+				}),
+			),
 			selectRow({ title: "日志等级", name: "LogLevel", options: levels, fallback: "WARN", after: () => {} }),
 		];
 		return group(

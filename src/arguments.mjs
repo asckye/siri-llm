@@ -39,6 +39,7 @@ const META = {
 	Timeout: { desc: ["[通用] 最多等多少秒", "要等模型写完才会显示，画图更慢。", "范围 10 到 110，默认 60。"] },
 	Policy: { desc: ["[通用] 请求模型时走哪个策略", "留空按你的规则自动选。", "连不上时，填你的代理策略组名称。"] },
 	AccountText: { desc: ["[设置页] 账号名处显示的文字", "可以用：{provider} 服务商、{model} 模型名、{balance} 余额。", "用「 · 」隔开成几段，哪一段的内容是空的，这一段就不显示。", "DeepSeek 能查余额，ChatGPT 订阅能查套餐和剩余额度。"] },
+	ShowModel: { options: ON_OFF, desc: ["[通用] 回答末尾显示模型名", "    ├ 1: 在 Siri 回答末尾附上本次实际响应的具体模型名", "    └ 0: 不附注（默认）"] },
 	EnableChat: { options: ON_OFF, desc: ["[接管] Siri 对话", "    ├ 1: 用你的模型回答（默认）", "    └ 0: 原样交给千问"] },
 	EnableCompose: { options: ON_OFF, desc: ["[接管] 写作工具里的「撰写」", "    ├ 1: 用你的模型来写（默认）", "    └ 0: 原样交给千问"] },
 	EnableVision: { options: ON_OFF, desc: ["[接管] 视觉智能（相机识图）", "    ├ 1: 用你的模型识图（默认），模型必须能识图", "    └ 0: 原样交给千问"] },
