@@ -34,8 +34,24 @@ export function client(boot) {
 	let draft = {};
 	let saving = false;
 	let toastTimer = 0;
+	let codexTimer = 0;
 	/** 只属于界面的临时状态 */
-	const ui = { page: "overview", open: {}, promptMode: {}, testText: "", testResult: null, testBusy: false, drawText: "", drawResult: null, drawBusy: false, balanceBusy: false, sheet: null };
+	const ui = {
+		page: "overview",
+		open: {},
+		promptMode: {},
+		testText: "",
+		testResult: null,
+		testBusy: false,
+		drawText: "",
+		drawResult: null,
+		drawBusy: false,
+		balanceBusy: false,
+		codexBusy: "",
+		codexInput: "",
+		codexError: "",
+		sheet: null,
+	};
 
 	/** 要当成元素属性（而不是网页标签属性）来设置的几项，它们的当前值和用户的操作有关 */
 	const LIVE = new Set(["value", "disabled", "selected"]);
@@ -217,6 +233,10 @@ export function client(boot) {
 	const button = ({ text, onclick, primary, danger, small, disabled, busy }) =>
 		h("button", { type: "button", class: "btn" + (primary ? " primary" : "") + (danger ? " danger" : "") + (small ? " small" : "") + (busy ? " iconic" : ""), disabled: Boolean(disabled || busy), onclick }, busy ? h("span", { class: "spin" }) : null, text);
 
+	/** 在新标签页打开外部网页的链接按钮 */
+	const extButton = ({ text, href, primary, small }) =>
+		h("a", { href, target: "_blank", rel: "noopener noreferrer", class: "btn" + (primary ? " primary" : "") + (small ? " small" : "") }, text);
+
 	/** 一行按钮 */
 	const actionRow = (...buttons) => h("div", { class: "row actions" }, ...buttons);
 
@@ -366,7 +386,17 @@ export function client(boot) {
 		const item = savedProvider();
 		const key = view.secrets[keyName(item)];
 		const blank = item.relay ? "未填写（中转可以不填）" : item.custom ? "未填写（可以不填）" : "未填写";
-		const rows = item.missing ? [] : [staticRow("密钥", key ? "已填写" + (key.hint ? " " + key.hint : "") : blank, key || keyOptional(item) ? "" : "bad")];
+		let authRow = null;
+		if (!item.missing) {
+			if (item.oauth) {
+				const cx = view.codex || {};
+				const who = cx.connected ? [cx.plan, cx.email || (cx.source === "key" ? "参数令牌" : "已登录 OAuth")].filter(Boolean).join(SEP) : "未登录";
+				authRow = staticRow("订阅账号", who, cx.connected ? "good" : "bad");
+			} else {
+				authRow = staticRow("密钥", key ? "已填写" + (key.hint ? " " + key.hint : "") : blank, key || keyOptional(item) ? "" : "bad");
+			}
+		}
+		const rows = authRow ? [authRow] : [];
 		if (status.balanceSupported) rows.push(row(label("余额"), h("span", { class: "value" }, ui.balanceBusy ? "查询中……" : status.balance || "查不到"), linkButton("刷新", refreshBalance)));
 		rows.push(staticRow("设置页账号名", status.accountName));
 		rows.push(staticRow("绘图", config.image ? (config.image.ok ? config.image.label + SEP + config.image.model : config.image.error) : "未启用", config.image && !config.image.ok ? "bad" : ""));
@@ -535,9 +565,84 @@ export function client(boot) {
 		return group("对话模型", rows, info.note + (open ? "\n「长度字段」只在设置了回答长度上限时才会用到。" : ""), MODEL_HINT);
 	};
 
+	const codexCard = item => {
+		const cx = view.codex || {};
+		const pending = cx.pending;
+		const manual = Boolean(ui.open.codexManual || pending?.kind === "pkce");
+		const flip = () => {
+			ui.open.codexManual = !manual;
+			renderOne("model");
+		};
+		const who = cx.connected ? [cx.plan, cx.email || (cx.source === "key" ? "参数令牌" : "已授权"), cx.accountHint].filter(Boolean).join(SEP) || "已登录" : "未登录";
+		const rows = [
+			providerRow(),
+			textRow({ title: "模型", name: modelName(item), placeholder: item.model || "必填", after: linkButton("选择", () => pickModel("chat")) }),
+			staticRow("订阅状态", who, cx.connected ? "good" : "bad"),
+			actionRow(
+				button({ text: pending?.kind === "device" ? "换一个设备码" : cx.connected ? "重新登录" : "设备码登录", primary: !cx.connected && pending?.kind !== "device", busy: ui.codexBusy === "device", disabled: Boolean(ui.codexBusy), onclick: startDeviceLogin }),
+				cx.connected && cx.source === "oauth" ? button({ text: "退出登录", danger: true, busy: ui.codexBusy === "logout", disabled: Boolean(ui.codexBusy), onclick: logoutCodexAccount }) : null,
+			),
+		];
+		if (pending?.kind === "device") {
+			rows.push(
+				h(
+					"div",
+					{ class: "row block" },
+					h("p", { class: "sublabel" }, "设备授权码"),
+					h("div", { class: "code-box" }, h("span", { class: "code-text" }, pending.userCode), linkButton("复制", () => copyText(pending.userCode))),
+					h("p", { class: "hint" }, "打开授权页填入上方代码并确认，页面会自动检测绑定。"),
+				),
+				actionRow(
+					extButton({ text: "打开授权页", href: pending.verifyUrl, primary: true }),
+					button({ text: "完成绑定", busy: ui.codexBusy === "poll", disabled: Boolean(ui.codexBusy), onclick: () => checkDeviceLogin(true) }),
+				),
+			);
+		}
+		rows.push(
+			h(
+				"div",
+				{
+					class: "row disclosure",
+					role: "button",
+					tabindex: "0",
+					"aria-expanded": manual ? "true" : "false",
+					onclick: flip,
+					onkeydown: event => {
+						if (event.key !== "Enter" && event.key !== " ") return;
+						event.preventDefault();
+						flip();
+					},
+				},
+				label("手动授权"),
+				h("span", { class: "value" }, pending?.kind === "pkce" ? "待粘贴" : "可选"),
+				h("span", { class: "chev" }, icon("chevron", 18)),
+			),
+		);
+		if (manual) {
+			rows.push(
+				actionRow(
+					button({ text: "生成授权链接", busy: ui.codexBusy === "pkce", disabled: Boolean(ui.codexBusy), onclick: startPkceLogin }),
+					pending?.kind === "pkce" && pending.authorizeUrl ? extButton({ text: "前往登录", href: pending.authorizeUrl, primary: true }) : null,
+				),
+				areaRow({
+					title: "回调地址 / Refresh Token / auth.json",
+					hint: "网页登录后跳到 localhost 打不开属正常，复制地址栏完整链接粘贴即可；也支持直接贴 Refresh Token 或 auth.json。",
+					value: ui.codexInput,
+					placeholder: "http://localhost:1455/auth/callback?code=... 或 rt_...",
+					rows: 3,
+					oninput: event => (ui.codexInput = event.target.value),
+				}),
+				actionRow(button({ text: "验证并绑定", primary: true, busy: ui.codexBusy === "import", disabled: Boolean(ui.codexBusy), onclick: submitCodexImport })),
+			);
+		}
+		if (ui.codexError) rows.push(resultRow({ ok: false, meta: "登录未完成", body: ui.codexError }));
+		return group("对话模型", rows, "免服务器直连 ChatGPT Plus / Pro / Team 订阅，令牌在本地自动续期。\n支持对话、创作、识图与联网搜索；画图可另选 Gemini 等服务商。", MODEL_HINT);
+	};
+
 	const modelCard = () => {
 		const item = provider();
 		if (item.custom) return customCard(item);
+		if (item.oauth) return codexCard(item);
 		const rows = [providerRow()];
 		if (item.missing) return group("对话模型", rows, "这个服务商已经删除了，请重新选一家。", MODEL_HINT);
 		if (item.relay) {
@@ -604,15 +709,17 @@ export function client(boot) {
 		const item = provider();
 		if (item.relay) return val("RelayFormat") || "openai";
 		if (item.custom) return item.format || "openai";
+		if (item.oauth) return "codex";
 		return item.id === "claude" ? "anthropic" : "openai";
 	};
 
-	/** 当前对话服务商能否开启联网搜索：支持 Responses、Claude 格式以及 DeepSeek；exclusive 表示与画图互斥 */
+	/** 当前对话服务商能否开启联网搜索：支持 Responses、ChatGPT 订阅、Claude 格式以及 DeepSeek；exclusive 表示与画图互斥 */
 	const searchCapability = () => {
 		const item = provider();
 		const format = chatFormat();
 		const model = val(modelName(item)) || item.model || "";
 		if (item.id === "deepseek") return { hint: "只有 deepseek-flash 支持", exclusive: true };
+		if (format === "codex") return { hint: "使用 ChatGPT 订阅联网搜索", exclusive: false };
 		if (format === "responses") return { hint: "使用 Responses 原生 web_search", exclusive: false };
 		if (format === "anthropic") {
 			const isGemini = /gemini/i.test(model);
@@ -928,7 +1035,110 @@ export function client(boot) {
 		app.replaceChildren(h("main", { class: "notice" }, logo(), h("h1", {}, title), h("p", {}, message)));
 	}
 
+	function stopCodexPoll() {
+		clearTimeout(codexTimer);
+		codexTimer = 0;
+	}
+
+	function scheduleCodexPoll() {
+		stopCodexPoll();
+		if (!view || view.codex?.pending?.kind !== "device") return;
+		const waitMs = Math.max(4, Number(view.codex.pending.interval) || 5) * 1000;
+		codexTimer = setTimeout(() => {
+			if (view?.codex?.pending?.kind === "device" && !ui.codexBusy) checkDeviceLogin(false);
+		}, waitMs);
+	}
+
+	async function copyText(text) {
+		try {
+			if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+				await navigator.clipboard.writeText(text);
+				return toast("已复制授权码");
+			}
+		} catch {
+			// 浏览器不让直接写剪贴板时提示长按复制
+		}
+		toast("请长按授权码手动复制");
+	}
+
+	async function runCodex(kind, action, body, onDone) {
+		stopCodexPoll();
+		ui.codexBusy = kind;
+		ui.codexError = "";
+		renderOne("model");
+		const result = await action(body);
+		ui.codexBusy = "";
+		if (!result.ok) {
+			ui.codexError = result.error || "操作失败。";
+			renderOne("model");
+			return toast(ui.codexError, "bad");
+		}
+		onDone(result);
+	}
+
+	const startDeviceLogin = () =>
+		runCodex("device", payload => api("codex-device", payload), { values: draft }, result => {
+			if (view) view.codex = result.codex;
+			renderOne("model");
+			scheduleCodexPoll();
+		});
+
+	async function checkDeviceLogin(manual) {
+		stopCodexPoll();
+		if (manual) {
+			ui.codexBusy = "poll";
+			ui.codexError = "";
+			renderOne("model");
+		}
+		const result = await api("codex-poll", { values: draft });
+		if (manual) ui.codexBusy = "";
+		if (!result.ok) {
+			ui.codexError = result.error || "检查授权失败。";
+			renderOne("model");
+			if (manual) toast(ui.codexError, "bad");
+			return;
+		}
+		if (!result.completed) {
+			if (manual) toast("还在等待网页确认授权，请先输入设备码并同意。");
+			renderOne("model");
+			scheduleCodexPoll();
+			return;
+		}
+		applyAuthView(result, "ChatGPT 订阅已登录");
+	}
+
+	const startPkceLogin = () =>
+		runCodex("pkce", () => api("codex-pkce"), undefined, result => {
+			ui.open.codexManual = true;
+			if (view) view.codex = result.codex;
+			renderOne("model");
+			toast("已生成链接，请点「前往登录」");
+		});
+
+	const submitCodexImport = () =>
+		runCodex("import", payload => api("codex-import", payload), { values: draft, input: ui.codexInput }, result => {
+			ui.codexInput = "";
+			ui.open.codexManual = false;
+			applyAuthView(result, "ChatGPT 订阅已绑定");
+		});
+
+	async function logoutCodexAccount() {
+		if (!(await ask("退出 ChatGPT 订阅", "清除手机本地保存的订阅登录状态？", { confirm: "退出", danger: true }))) return;
+		runCodex("logout", () => api("codex-logout"), undefined, result => applyAuthView(result, "已退出登录"));
+	}
+
+	function applyAuthView(result, message) {
+		ui.codexError = "";
+		if (!view) return;
+		Object.assign(view, { codex: result.codex, status: result.status, config: result.config, stats: result.stats, history: result.history });
+		renderChrome();
+		renderPage();
+		toast(message);
+		refreshBalance();
+	}
+
 	function expire() {
+		stopCodexPoll();
 		view = null;
 		closeSheet();
 		syncBar();
@@ -1201,6 +1411,7 @@ export function client(boot) {
 		view = result;
 		renderAll();
 		syncBar();
+		scheduleCodexPoll();
 		refreshBalance();
 	})();
 }

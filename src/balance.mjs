@@ -1,3 +1,4 @@
+import { CODEX_USAGE_URL, ensureCodexConfig, formatPlan } from "./codex-auth.mjs";
 import { USER_AGENT } from "./constants.mjs";
 import { fetch } from "./deps.mjs";
 import { failureText } from "./llm.mjs";
@@ -36,6 +37,17 @@ const SOURCES = {
 			return text && json.is_available === false ? `${text}（余额不足）` : text;
 		},
 	},
+	codex: {
+		url: CODEX_USAGE_URL,
+		read(json) {
+			const plan = formatPlan(json?.plan_type);
+			const limit = json?.rate_limit;
+			const used = Number(limit?.primary_window?.used_percent);
+			if (limit?.limit_reached === true) return [plan, "额度已满"].filter(Boolean).join(" ");
+			if (Number.isFinite(used)) return [plan, `剩余 ${Math.max(0, Math.min(100, Math.round(100 - used)))}%`].filter(Boolean).join(" ");
+			return plan;
+		},
+	},
 };
 
 /**
@@ -49,8 +61,8 @@ function fingerprint(key) {
 	return (hash >>> 0).toString(16);
 }
 
-/** 缓存的余额属于哪个账号：服务商 + 密钥指纹 */
-const balanceId = cfg => `${cfg.provider}:${fingerprint(cfg.key)}`;
+/** 缓存的余额属于哪个账号：服务商 + 密钥指纹（Codex 令牌会自动轮换，优先按账户 ID 识别） */
+const balanceId = cfg => `${cfg.provider}:${fingerprint(cfg.provider === "codex" ? (cfg.accountId || cfg.seedKey || cfg.key) : cfg.key)}`;
 
 /**
  * 这家服务商能不能查余额。
@@ -84,12 +96,13 @@ export async function getBalance(cfg, { force = false, timeout = 5 } = {}) {
 	const cached = saved?.id === id ? saved : undefined;
 	if (cached && !force && Date.now() - cached.t < TTL) return cached.text;
 	try {
+		const active = cfg.provider === "codex" ? await ensureCodexConfig(cfg, { timeout }) : cfg;
 		const response = await fetch({
 			url: source.url,
 			method: "GET",
-			headers: { Authorization: `Bearer ${cfg.key}`, Accept: "application/json", "User-Agent": USER_AGENT },
+			headers: { ...(active.headers ?? {}), Authorization: `Bearer ${active.key}`, Accept: "application/json", "User-Agent": USER_AGENT },
 			timeout,
-			...(cfg.policy && { policy: cfg.policy }),
+			...(active.policy && { policy: active.policy }),
 		});
 		if (response.status < 200 || response.status >= 300) throw new Error(`HTTP ${response.status}`);
 		const text = source.read(JSON.parse(response.body));

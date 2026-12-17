@@ -1,3 +1,4 @@
+import { codexHeaders, resolveCodexAuth } from "./codex-auth.mjs";
 import { DEFAULT_COMPOSE_PROMPT } from "./compose.mjs";
 import { customProviderId, parseProviderId, readCustom, resolveCustom } from "./custom.mjs";
 import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
@@ -184,6 +185,26 @@ function resolveBuiltin(name, text) {
 		format = raw === "claude" ? "anthropic" : raw;
 	}
 	if (!model) return failed(`${preset.label} 的模型名称（${preset.arg}Model）没填。`);
+	if (name === "codex") {
+		const auth = resolveCodexAuth({ CodexKey: key });
+		if (!auth.ready) return failed("ChatGPT 订阅还没登录，请在设置面板里登录，或在参数（CodexKey）里填入 Refresh Token。");
+		return {
+			ok: true,
+			provider: name,
+			label: preset.label,
+			format,
+			baseURL,
+			key: auth.accessToken || auth.refreshToken,
+			...(key && { seedKey: key }),
+			...(auth.accountId && { accountId: auth.accountId }),
+			headers: codexHeaders(auth.accountId),
+			oauthSource: auth.source,
+			model,
+			vision: true,
+			site: preset.site,
+			thirdParty: false,
+		};
+	}
 	// 自己部署的中转可能不需要密钥，只有官方服务商必须填
 	if (!key && name !== "relay") return failed(`${preset.label} 的密钥（${preset.arg}Key）没填。`);
 	return {

@@ -1,3 +1,4 @@
+import { ensureCodexConfig } from "./codex-auth.mjs";
 import { USER_AGENT } from "./constants.mjs";
 import { fetch, wait } from "./deps.mjs";
 import { headerOf } from "./headers.mjs";
@@ -136,7 +137,7 @@ export function mergeHeaders(base, extra) {
  * @param {Record<string, string>} [defaults] 这类请求自己要带的头，如 Content-Type
  * @returns {Record<string, string>} 请求头
  */
-export const requestHeaders = (cfg, defaults = {}) => mergeHeaders({ ...defaults, Accept: "application/json", "User-Agent": cfg.userAgent || USER_AGENT, ...authHeaders(cfg) }, cfg.headers);
+export const requestHeaders = (cfg, defaults = {}) => mergeHeaders({ Accept: "application/json", "User-Agent": cfg.userAgent || USER_AGENT, ...authHeaders(cfg), ...defaults }, cfg.headers);
 
 /**
  * 内部 parts → OpenAI content。没有图片时压成字符串，兼容最广的 OpenAI 兼容服务。
@@ -205,6 +206,13 @@ export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens,
 		};
 		setTools(body, tools, serverTools, t => ({ name: t.name, description: t.description, input_schema: t.parameters }));
 		return finish(endpoint(cfg.baseURL, "/messages"), body);
+	}
+	if (cfg.format === "codex") {
+		// ChatGPT 订阅（Codex OAuth）后端强制要求 stream:true 与 store:false，且不接受 max_output_tokens
+		const codexReqHeaders = requestHeaders(cfg, { "Content-Type": "application/json", Accept: "text/event-stream" });
+		const body = { model: cfg.model, stream: true, store: false, instructions: system, input: messages.map(m => ({ role: m.role, content: m.parts.map(part => responsesPart(m.role, part)) })) };
+		setTools(body, tools, serverTools, t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters }));
+		return { url: endpoint(cfg.baseURL, "/responses"), headers: codexReqHeaders, body: JSON.stringify({ ...body, ...cfg.body }) };
 	}
 	if (cfg.format === "responses") {
 		// store: false —— 不让服务商替你保存这次对话
@@ -401,6 +409,16 @@ function parseReplyBody(body, status, contentType) {
 	if (/^\s*(data|event):/.test(body)) {
 		const annotations = [];
 		const seen = new Set();
+		const toolCalls = [];
+		const seenCalls = new Set();
+		let completedText = "";
+		const pushCall = item => {
+			if (item?.type !== "function_call" || !item.name) return;
+			const id = item.call_id || item.id || `${item.name}:${item.arguments ?? ""}`;
+			if (seenCalls.has(id)) return;
+			seenCalls.add(id);
+			toolCalls.push({ name: item.name, arguments: toolArguments(item.arguments) });
+		};
 		const text = body
 			.split(/\r?\n\r?\n/)
 			.flatMap(block => block.split(/\r?\n/).filter(line => line.startsWith("data:")))
@@ -409,10 +427,15 @@ function parseReplyBody(body, status, contentType) {
 			.map(data => {
 				const chunk = JSON.parse(data);
 				extractAnnotations(chunk, annotations, seen);
+				if (chunk?.type === "response.output_item.done") pushCall(chunk.item);
+				if ((chunk?.type === "response.completed" || chunk?.type === "response.done") && Array.isArray(chunk.response?.output)) {
+					for (const item of chunk.response.output) pushCall(item);
+					completedText = extractResponses(chunk.response).text || completedText;
+				}
 				return extractAnswer(chunk).text;
 			})
 			.join("");
-		return { text, toolCalls: [], ...(annotations.length > 0 && { annotations }) };
+		return { text: text || completedText, toolCalls, ...(annotations.length > 0 && { annotations }) };
 	}
 	let json;
 	try {
@@ -447,13 +470,33 @@ export function stripThinking(text) {
  * @throws {UpstreamError} 网络失败、非 2xx、上游报错时，message 是可直接给用户看的中文
  */
 export async function callModel(cfg, messages, { maxTokens, timeout = cfg.timeout, tools, serverTools, now = new Date(), system = cfg.system } = {}) {
+	let active = cfg;
+	if (cfg.provider === "codex") {
+		try {
+			active = await ensureCodexConfig(cfg, { timeout });
+		} catch (error) {
+			throw new UpstreamError(failureText(error));
+		}
+	}
 	// 每次请求都在系统提示词最后附上手机上的当前时间（见 src/now.mjs）
-	const request = buildRequest(cfg, `${system}\n\n${describeNow(now)}`, messages, { ...(maxTokens !== undefined && { maxTokens }), tools, serverTools });
+	const fullSystem = `${system}\n\n${describeNow(now)}`;
+	const send = current => {
+		const request = buildRequest(current, fullSystem, messages, { ...(maxTokens !== undefined && { maxTokens }), tools, serverTools });
+		return fetchWithRetry({ url: request.url, method: "POST", headers: request.headers, body: request.body, timeout, ...(current.policy && { policy: current.policy }) });
+	};
 	let response;
 	try {
-		response = await fetchWithRetry({ url: request.url, method: "POST", headers: request.headers, body: request.body, timeout, ...(cfg.policy && { policy: cfg.policy }) });
+		response = await send(active);
 	} catch (error) {
 		throw new UpstreamError(`连不上模型服务：${failureText(error)}`);
+	}
+	if (response.status === 401 && cfg.provider === "codex") {
+		try {
+			const refreshed = await ensureCodexConfig(cfg, { force: true, timeout });
+			if (refreshed.key && refreshed.key !== active.key) response = await send(refreshed);
+		} catch {
+			// 刷新失败时保留原 401 响应给用户看
+		}
 	}
 	return parseResponse(response.status, typeof response.body === "string" ? response.body : "", headerOf(response.headers, "content-type"));
 }

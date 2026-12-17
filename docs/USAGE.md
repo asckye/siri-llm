@@ -4,7 +4,7 @@
 
 Surge、Loon、Quantumult X、Stash、Shadowrocket 通用：把 Siri 的通用问答和画图（原本转给千问）改成用你自己的大模型。**不需要服务器**。
 
-支持 Grok、Claude、GPT、Gemini、DeepSeek，以及任何 OpenAI 兼容或 Claude 格式的中转；还可以在设置面板里添加任意多份[自定义服务商](#自定义服务商)（OpenAI 兼容、OpenAI Responses、Claude 格式、Azure OpenAI，常用服务有模板，不用自己查地址）。密钥和模型名可以在模块参数里填，也可以在手机浏览器里打开的[设置面板](#设置面板)里改和测试；状态看 Surge 面板。脚本基于 [util](https://github.com/NSNanoCat/util)（`fetch` / `done` / `Storage` / `Console` / `time`）。
+支持 Grok、Claude、GPT、**ChatGPT 订阅（Codex OAuth 免密钥登录）**、Gemini、DeepSeek，以及任何 OpenAI 兼容或 Claude 格式的中转；还可以在设置面板里添加任意多份[自定义服务商](#自定义服务商)（OpenAI 兼容、OpenAI Responses、Claude 格式、Azure OpenAI，常用服务有模板，不用自己查地址）。密钥和模型名可以在模块参数里填，也可以在手机浏览器里打开的[设置面板](#设置面板)里改和测试；状态看 Surge 面板。脚本基于 [util](https://github.com/NSNanoCat/util)（`fetch` / `done` / `Storage` / `Console` / `time`）。
 
 ## 工作原理
 
@@ -60,10 +60,11 @@ Surge、Loon、Quantumult X、Stash、Shadowrocket 通用：把 Siri 的通用�
 
 | 参数 | 说明 |
 | --- | --- |
-| `Provider` | 现在用哪一家：`grok` / `claude` / `openai` / `gemini` / `deepseek` / `relay` |
+| `Provider` | 现在用哪一家：`grok` / `claude` / `openai` / `codex`（ChatGPT 订阅） / `gemini` / `deepseek` / `relay` |
 | `GrokKey`、`GrokModel` | Grok 的密钥和模型名 |
 | `ClaudeKey`、`ClaudeModel` | Claude 的密钥和模型名 |
 | `OpenAIKey`、`OpenAIModel` | GPT 的密钥和模型名 |
+| `CodexKey`、`CodexModel` | ChatGPT 订阅的 Refresh Token（推荐在设置面板直接点「设备码登录」，这里可留空）和模型名（默认 `gpt-6.2-sol`） |
 | `GeminiKey`、`GeminiModel` | Gemini 的密钥和模型名 |
 | `DeepSeekKey`、`DeepSeekModel` | DeepSeek 的密钥和模型名 |
 | `RelayURL`、`RelayKey`、`RelayModel`、`RelayFormat` | 普通中转：地址、密钥、模型名、格式（`openai`、`responses` 或 `anthropic`） |
@@ -79,7 +80,7 @@ Surge、Loon、Quantumult X、Stash、Shadowrocket 通用：把 Siri 的通用�
 | `EnableChat`、`EnableCompose`、`EnableVision`、`EnableAccount` | 接管开关：Siri 对话、写作工具、视觉智能、设置页账号名。默认 `1`（打开），填 `0` 就原样交给千问，见[接管开关](#接管开关) |
 | `LogLevel` | 日志等级，默认 `WARN` |
 
-- **密钥必须是开发者平台的 API 密钥。** Claude、ChatGPT 的网页版订阅登录不能用。
+- **官方 API 服务商（`grok`、`claude`、`openai`、`gemini`、`deepseek`）填的是开发者平台 API 密钥。** 如果想用 **ChatGPT 订阅（Plus / Pro / Team）**，请把服务商选为 **ChatGPT 订阅（`codex`）**，在设置面板里直接用设备码或网页授权登录，令牌会在手机本地自动续期，无需额外部署中转服务器。
 - 模型名默认值只是参考，请改成你的账号能用的名称。
 - 三家内置预设会在对话请求里固定带一个参数：Grok 的 `grok-4.3` 到 `grok-4.7` 带 `reasoning_effort: "low"`（默认强度要等十几秒甚至更久）；DeepSeek 带 `thinking: {"type": "disabled"}`（默认开思考，而带工具的请求要回传全部历史思考内容，否则报 400；关掉和原来的 `deepseek-chat` 一样）；GPT 用默认的 `gpt-6-luna` 时带 `reasoning_effort: "none"`（Chat Completions 里 GPT-6 系列只有这样才能带工具）。想自己控制参数，用自定义服务商的「额外请求体参数」。
 - 模块参数里的文本不要出现英文双引号。`& = % +` 等字符可以放心用。（在设置面板里写系统提示词没有这个限制。）
@@ -252,7 +253,7 @@ iOS 的写作工具里的「撰写」也用千问。它和 Siri 发到同一个�
 
 **怎么打开**
 
-打开 iOS 设置 → 千问 → 点「反馈与申诉」，浏览器会直接打开设置面板。
+打开 iOS 设置 → 千问 → 点「反馈与申诉」，浏览器会直接打开设置面板（也可以直接在 Safari 地址栏打开 `https://oauth2-open.qianwen.com/gateway/oauth/banned`）。
 
 这一步借用的是千问设置里「反馈与申诉」的页面（`oauth2-open.qianwen.com/gateway/oauth/banned`）。装了模块之后，点它看到的不再是千问的申诉页，而是直接跳到设置面板。不需要通知权限。
 

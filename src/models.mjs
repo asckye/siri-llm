@@ -1,3 +1,4 @@
+import { CODEX_CLIENT_VERSION, CODEX_DEFAULT_MODELS, ensureCodexConfig } from "./codex-auth.mjs";
 import { fetch } from "./deps.mjs";
 import { headerOf } from "./headers.mjs";
 import { UpstreamError, apiRoot, errorMessage, failureText, notJsonError, requestHeaders } from "./llm.mjs";
@@ -23,8 +24,11 @@ export const isChatModel = id => !NOT_CHAT.test(id);
  */
 export function buildModelsRequest(source) {
 	const root = apiRoot(source.baseURL);
+	let path = "/models";
+	if (source.format === "anthropic") path = "/models?limit=1000";
+	else if (source.format === "codex") path = `/models?client_version=${CODEX_CLIENT_VERSION}`;
 	return {
-		url: source.format === "anthropic" ? `${root}/models?limit=1000` : `${root}/models`,
+		url: `${root}${path}`,
 		headers: requestHeaders(source),
 	};
 }
@@ -49,7 +53,7 @@ export function parseModels(status, body, contentType) {
 	if (json?.error) throw new UpstreamError(`上游报错：${errorMessage(JSON.stringify(json))}`);
 	const list = Array.isArray(json) ? json : (json?.data ?? json?.models);
 	const ids = (Array.isArray(list) ? list : [])
-		.map(item => (typeof item === "string" ? item : (item?.id ?? item?.name)))
+		.map(item => (typeof item === "string" ? item : (item?.id ?? item?.slug ?? item?.name)))
 		.filter(id => typeof id === "string" && id !== "")
 		.map(id => id.replace(/^models\//, ""));
 	return [...new Set(ids)].sort().slice(0, MAX_MODELS);
@@ -64,12 +68,22 @@ export function parseModels(status, body, contentType) {
  */
 export async function listModels(source, { timeout = 15 } = {}) {
 	if (source.format === "azure") throw new UpstreamError("Azure OpenAI 没法列出部署，请直接填部署名称。");
-	const { url, headers } = buildModelsRequest(source);
+	let active = source;
+	if (source.provider === "codex") {
+		try {
+			active = await ensureCodexConfig(source, { timeout });
+		} catch (error) {
+			throw new UpstreamError(failureText(error));
+		}
+	}
+	const { url, headers } = buildModelsRequest(active);
 	let response;
 	try {
-		response = await fetch({ url, method: "GET", headers, timeout, ...(source.policy && { policy: source.policy }) });
+		response = await fetch({ url, method: "GET", headers, timeout, ...(active.policy && { policy: active.policy }) });
 	} catch (error) {
 		throw new UpstreamError(`连不上模型服务：${failureText(error)}`);
 	}
-	return parseModels(response.status, typeof response.body === "string" ? response.body : "", headerOf(response.headers, "content-type"));
+	if (active.provider === "codex" && response.status === 404) return [...CODEX_DEFAULT_MODELS];
+	const found = parseModels(response.status, typeof response.body === "string" ? response.body : "", headerOf(response.headers, "content-type"));
+	return active.provider === "codex" && found.length === 0 ? [...CODEX_DEFAULT_MODELS] : found;
 }

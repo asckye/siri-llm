@@ -20,13 +20,13 @@
 Surge、Loon、Quantumult X、Stash、Shadowrocket 通用：把 Siri 的通用问答和画图改成用你自己的大模型，不需要服务器。
 
 写作工具的「撰写」和视觉智能也一并接管，每一项都能单独开关，关掉的原样交给千问。
-支持 Grok、Claude、GPT、Gemini、DeepSeek，以及 OpenAI 兼容和 Claude 格式的中转，还能添加自己的服务商。
-Responses、Claude 格式和 DeepSeek 可以打开联网搜索，回答附来源卡片。
+支持 Grok、Claude、GPT、**ChatGPT 订阅（Plus / Pro / Team 免密钥登录）**、Gemini、DeepSeek，以及 OpenAI 兼容和 Claude 格式的中转，还能添加自己的服务商。
+ChatGPT 订阅、Responses、Claude 格式和 DeepSeek 可以打开联网搜索，回答附来源卡片。
 Gemini、ChatGPT 和 Grok 可以基于你发来的照片改图。
 
 ## 打开方法
 
-装好并开启 MITM 后，打开 iOS 设置 → 千问 → 反馈与申诉，浏览器会直接打开设置面板。
+装好并开启 MITM 后，打开 iOS 设置 → 千问 → 反馈与申诉，浏览器会直接打开设置面板（尚未登录千问时，也可直接在 Safari 访问 `https://oauth2-open.qianwen.com/gateway/oauth/banned` 打开设置面板；但要让 Siri 触发请求仍需在系统设置里激活一次千问扩展）。
 模型、密钥、提示词和每一项开关都在里面改，Surge、Loon、Stash 也可以在模块 / 插件 / 覆写参数里填。
 
 ## 安装

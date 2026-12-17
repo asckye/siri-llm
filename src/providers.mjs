@@ -1,3 +1,4 @@
+import { CODEX_BASE_URL } from "./codex-auth.mjs";
 import { customProviderId, parseProviderId } from "./custom.mjs";
 
 /** DeepSeek 的联网搜索和读链接：由服务商自己执行，请求里只要声明（见 docs/DEVELOPMENT.md） */
@@ -17,7 +18,7 @@ export const ANTHROPIC_WEB_TOOLS = [{ type: "web_search_20250305", name: "web_se
  */
 export function resolveServerTools({ provider, format, model }) {
 	if (provider === "deepseek") return /^deepseek-flash$/i.test(model) ? { tools: DEEPSEEK_WEB_TOOLS, exclusive: true } : null;
-	if (format === "responses") return { tools: RESPONSES_WEB_TOOLS, exclusive: false };
+	if (format === "responses" || format === "codex") return { tools: RESPONSES_WEB_TOOLS, exclusive: false };
 	if (format === "anthropic") return { tools: ANTHROPIC_WEB_TOOLS, exclusive: /gemini/i.test(model) };
 	return null;
 }
@@ -70,6 +71,16 @@ export const PROVIDERS = {
 		// gpt-image 系列默认返回很大的 PNG，改成 JPEG 才放得进 Surge 的本地存储
 		image: { model: "gpt-image-2.6-flare", body: model => (model.startsWith("gpt-image") ? { output_format: "jpeg" } : {}) },
 	},
+	codex: {
+		label: "ChatGPT 订阅",
+		arg: "Codex",
+		format: "codex",
+		baseURL: CODEX_BASE_URL,
+		model: "gpt-6.2-sol",
+		vision: true,
+		site: "https://chatgpt.com",
+		oauth: true,
+	},
 	gemini: {
 		label: "Gemini",
 		arg: "Gemini",
@@ -102,7 +113,7 @@ export const PROVIDERS = {
 export const DEFAULT_PROVIDER = "grok";
 
 /** 常见的别名 */
-const ALIASES = { xai: "grok", anthropic: "claude", gpt: "openai", chatgpt: "openai", google: "gemini", custom: "relay", 中转: "relay" };
+const ALIASES = { xai: "grok", anthropic: "claude", gpt: "openai", chatgpt: "openai", "chatgpt-plus": "codex", "chatgpt-sub": "codex", sub: "codex", 订阅: "codex", google: "gemini", custom: "relay", 中转: "relay" };
 
 /**
  * 把用户填的服务商名字规范成内置名称，或者 custom:<编号>（自定义服务商，在不在由 resolveConfig 再查）。

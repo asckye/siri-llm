@@ -1,7 +1,8 @@
 import { describeAccount } from "./account.mjs";
-import { ARGUMENTS } from "./arguments.mjs";
+import { ARGUMENT_DEFAULTS } from "./argument-defaults.mjs";
 import { cachedBalance, getBalance, supportsBalance } from "./balance.mjs";
 import { bytesToBase64 } from "./bytes.mjs";
+import { clearCodexAuth, describeCodexAuth, importCodexAuth, pollCodexDevice, startCodexDevice, startCodexPkce } from "./codex-auth.mjs";
 import { DEFAULT_COMPOSE_PROMPT } from "./compose.mjs";
 import { TIMEOUT, defaultSystemPrompt, maskKey, resolveConfig, resolveImageConfig } from "./config.mjs";
 import { USER_AGENT } from "./constants.mjs";
@@ -48,7 +49,7 @@ export class ApiError extends Error {
 const plain = text => text.replace(/\uff08[A-Za-z]+\uff09/g, "");
 
 /** 每个参数的默认值（来自模块参数表） */
-const DEFAULTS = Object.fromEntries(ARGUMENTS.map(({ name, value }) => [name, value]));
+const DEFAULTS = Object.fromEntries(ARGUMENT_DEFAULTS.map(({ name, value }) => [name, value]));
 /** 存密钥的那些参数：值不会出现在任何响应里 */
 const SECRET_NAMES = new Set(Object.values(PROVIDERS).map(({ arg }) => `${arg}Key`));
 
@@ -57,7 +58,16 @@ const SECRET_NAMES = new Set(Object.values(PROVIDERS).map(({ arg }) => `${arg}Ke
  * @returns {{id:string,label:string,arg:string,model:string,relay:boolean,balance:boolean,image:{model:string}|null}[]} 服务商
  */
 const describeProviders = () =>
-	Object.entries(PROVIDERS).map(([id, { label, arg, model, image }]) => ({ id, label, arg, model, relay: id === "relay", balance: supportsBalance({ provider: id }), image: image ? { model: image.model } : null }));
+	Object.entries(PROVIDERS).map(([id, { label, arg, model, image, oauth }]) => ({
+		id,
+		label,
+		arg,
+		model,
+		relay: id === "relay",
+		...(oauth && { oauth: true }),
+		balance: supportsBalance({ provider: id }),
+		image: image ? { model: image.model } : null,
+	}));
 
 /**
  * 把配置的结果整理成给前端看的一小段（不含密钥）。
@@ -86,7 +96,7 @@ export function buildView() {
 	const state = readState();
 	const values = {};
 	const secrets = {};
-	for (const { name, value } of ARGUMENTS) {
+	for (const { name, value } of ARGUMENT_DEFAULTS) {
 		if (SECRET_NAMES.has(name)) {
 			const key = (args[name] ?? "").replace(/^Bearer\s+/i, "");
 			// 只给前端「有没有填」和遮住的样子；太短的密钥连遮住的样子也不给
@@ -145,6 +155,7 @@ export function buildView() {
 		features,
 		stats,
 		history: records.map(describeEntry),
+		codex: describeCodexAuth(args),
 		config: summarize(cfg, resolveImageConfig(args)),
 		status: {
 			test: test ? describeTest(test) : "",
@@ -275,6 +286,51 @@ async function balance() {
 	return { ok: true, balance: text ?? null, accountName: describeAccount(cfg, text) };
 }
 
+/** 发起 ChatGPT 订阅设备码登录 */
+async function codexDevice({ values }) {
+	const args = draftArgs(values);
+	try {
+		const device = await startCodexDevice({ policy: args.Policy || undefined, timeout: WAIT.models });
+		return { ok: true, ...device, codex: describeCodexAuth(args) };
+	} catch (error) {
+		return { ok: false, error: failureText(error) };
+	}
+}
+
+/** 轮询检查设备码是否已在网页端确认授权 */
+async function codexPoll({ values }) {
+	const args = draftArgs(values);
+	try {
+		const out = await pollCodexDevice({ policy: args.Policy || undefined, timeout: WAIT.models });
+		return out.completed ? { ...buildView(), completed: true } : { ok: true, completed: false };
+	} catch (error) {
+		return { ok: false, error: failureText(error) };
+	}
+}
+
+/** 生成 ChatGPT 订阅网页授权链接（PKCE） */
+function codexPkce() {
+	const out = startCodexPkce();
+	return { ok: true, ...out, codex: describeCodexAuth(loadArgs()) };
+}
+
+/** 导入回调地址、Refresh Token 或 auth.json 完成绑定 */
+async function codexImport({ values, input }) {
+	const args = draftArgs(values);
+	try {
+		await importCodexAuth(typeof input === "string" ? input : "", { policy: args.Policy || undefined, timeout: WAIT.models });
+		return buildView();
+	} catch (error) {
+		return { ok: false, error: failureText(error) };
+	}
+}
+
+/** 退出 ChatGPT 订阅登录并清除本地 OAuth 凭证 */
+function codexLogout() {
+	clearCodexAuth();
+	return buildView();
+}
+
 const ACTIONS = {
 	state: () => buildView(),
 	save,
@@ -282,7 +338,12 @@ const ACTIONS = {
 	models,
 	draw,
 	balance,
-	/** 清掉面板里保存的设置，改回用模块参数（自定义服务商没有模块参数可退，保留） */
+	"codex-device": codexDevice,
+	"codex-poll": codexPoll,
+	"codex-pkce": codexPkce,
+	"codex-import": codexImport,
+	"codex-logout": codexLogout,
+	/** 清掉面板里保存的设置，改回用模块参数（自定义服务商和 OAuth 登录态没有模块参数可退，保留） */
 	reset: () => {
 		clearSettings({ keepCustom: true });
 		return buildView();

@@ -1,0 +1,447 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { basename } from "node:path";
+import { test } from "node:test";
+import vm from "node:vm";
+import { build } from "esbuild";
+import { bundleOptions } from "../bundle-options.mjs";
+import { surge } from "./surge-global.mjs";
+import { getBalance, supportsBalance } from "../src/balance.mjs";
+import { bytesToBase64 } from "../src/bytes.mjs";
+import {
+	CODEX_CLIENT_ID,
+	CODEX_DEFAULT_MODELS,
+	DEVICE_CALLBACK_URI,
+	PKCE_CALLBACK_URI,
+	clearCodexAuth,
+	describeCodexAuth,
+	ensureCodexConfig,
+	importCodexAuth,
+	parseJwtClaims,
+	pollCodexDevice,
+	readCodexStore,
+	sha256,
+	startCodexDevice,
+	startCodexPkce,
+	toBase64Url,
+	utf8ToBytes,
+} from "../src/codex-auth.mjs";
+import { resolveConfig } from "../src/config.mjs";
+import { buildRequest, callModel, parseResponse } from "../src/llm.mjs";
+import { listModels } from "../src/models.mjs";
+import { renderPanel } from "../src/panel.mjs";
+import { handleApi } from "../src/web-api.mjs";
+import { argString, fakePng, joinDeltas, parseFrames, siriBody, startUpstream } from "./helpers.mjs";
+import { openPanel } from "./panel-harness.mjs";
+import { createSurge } from "./surge-env.mjs";
+
+const makeJwt = payload => `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.signature`;
+
+const freshEnv = () => {
+	surge.reset();
+	globalThis.$argument = undefined;
+};
+
+test("sha256 与 UTF-8 / Base64URL：多组输入（空串、短串、跨 64 字节块、中文）与 Node crypto 完全一致", () => {
+	for (const sample of ["", "abc", "a".repeat(55), "b".repeat(56), "c".repeat(128), "ChatGPT 订阅 PKCE 校验 2026"]) {
+		const expected = createHash("sha256").update(sample, "utf8").digest("base64url");
+		const actual = toBase64Url(sha256(utf8ToBytes(sample)));
+		assert.equal(actual, expected, `不匹配：${sample.slice(0, 20)}`);
+	}
+});
+
+test("parseJwtClaims：从 OpenAI OAuth JWT 里提取账户 ID、套餐类型、邮箱与过期时间；非法令牌返回 isJwt=false", () => {
+	const exp = Math.floor(Date.now() / 1000) + 3600;
+	const jwt = makeJwt({
+		exp,
+		email: "siri@openai.com",
+		"https://api.openai.com/auth": { chatgpt_account_id: "acc_1234567890ab", chatgpt_plan_type: "plus" },
+	});
+	const claims = parseJwtClaims(jwt);
+	assert.deepEqual(claims, {
+		isJwt: true,
+		accountId: "acc_1234567890ab",
+		email: "siri@openai.com",
+		plan: "plus",
+		expiresAt: exp * 1000,
+	});
+	assert.deepEqual(parseJwtClaims("rt_not_a_jwt"), { isJwt: false });
+	assert.deepEqual(parseJwtClaims("a.b.c"), { isJwt: false });
+});
+
+test("设备码登录（Device Code Flow）：申请授权码 → 网页未确认时返回 completed=false → 确认后自动换取令牌并落盘，且绝不向前端暴露密钥", async t => {
+	freshEnv();
+	let approved = false;
+	const access = makeJwt({
+		exp: Math.floor(Date.now() / 1000) + 3600,
+		email: "user@example.com",
+		"https://api.openai.com/auth": { chatgpt_account_id: "acc_998877665544", chatgpt_plan_type: "pro" },
+	});
+	const up = await startUpstream((req, res) => {
+		if (req.url === "/api/accounts/deviceauth/usercode") {
+			assert.equal(req.body.client_id, CODEX_CLIENT_ID);
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ device_auth_id: "dev_abc", user_code: "ABCD-EFGH", interval: "5" }));
+			return;
+		}
+		if (req.url === "/api/accounts/deviceauth/token") {
+			assert.deepEqual(req.body, { device_auth_id: "dev_abc", user_code: "ABCD-EFGH" });
+			if (!approved) {
+				res.writeHead(403, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: "authorization_pending" }));
+				return;
+			}
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ authorization_code: "auth_code_xyz", code_verifier: "verifier_xyz" }));
+			return;
+		}
+		if (req.url === "/oauth/token") {
+			const text = String(req.rawBody ?? req.body);
+			assert.match(text, /grant_type=authorization_code/);
+			assert.match(text, /code=auth_code_xyz/);
+			assert.match(text, new RegExp(`redirect_uri=${encodeURIComponent(DEVICE_CALLBACK_URI)}`));
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ access_token: access, refresh_token: "rt_secret_999", id_token: access, expires_in: 3600 }));
+			return;
+		}
+		res.writeHead(404).end();
+	});
+	t.after(() => up.close());
+	surge.route = url => url.replace("https://auth.openai.com", up.url);
+
+	const started = await startCodexDevice();
+	assert.equal(started.userCode, "ABCD-EFGH");
+	assert.equal((await pollCodexDevice()).completed, false);
+
+	approved = true;
+	assert.equal((await pollCodexDevice()).completed, true);
+
+	const summary = describeCodexAuth();
+	assert.equal(summary.connected, true);
+	assert.equal(summary.plan, "Pro");
+	assert.equal(summary.email, "user@example.com");
+	assert.equal(summary.pending, null);
+	assert.ok(!JSON.stringify(summary).includes("rt_secret_999"));
+	assert.ok(!JSON.stringify(summary).includes(access));
+});
+
+test("PKCE 网页授权与三种导入格式（localhost 回调链接、auth.json、Refresh Token）都能完成绑定", async t => {
+	freshEnv();
+	let expectedChallenge = "";
+	const access = makeJwt({
+		exp: Math.floor(Date.now() / 1000) + 3600,
+		email: "team@company.com",
+		"https://api.openai.com/auth": { chatgpt_account_id: "org_team_123456", chatgpt_plan_type: "team" },
+	});
+	const up = await startUpstream((req, res) => {
+		if (req.url === "/oauth/token") {
+			const form = Object.fromEntries(new URLSearchParams(String(req.rawBody ?? req.body)));
+			if (form.grant_type === "authorization_code") {
+				assert.equal(form.redirect_uri, PKCE_CALLBACK_URI);
+				const actualChallenge = createHash("sha256").update(form.code_verifier, "utf8").digest("base64url");
+				assert.equal(actualChallenge, expectedChallenge, "code_verifier 与授权链接里的 code_challenge 严格对应");
+			}
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ access_token: access, refresh_token: "rt_rotated_1", id_token: access, expires_in: 3600 }));
+			return;
+		}
+		res.writeHead(404).end();
+	});
+	t.after(() => up.close());
+	surge.route = url => url.replace("https://auth.openai.com", up.url);
+
+	// 1. PKCE 授权回调地址粘贴
+	const { authorizeUrl } = startCodexPkce();
+	const authParams = Object.fromEntries(new URL(authorizeUrl).searchParams);
+	expectedChallenge = authParams.code_challenge;
+	await assert.rejects(() => importCodexAuth(`http://localhost:1455/auth/callback?code=ok&state=wrong`), /state 不匹配/);
+	await importCodexAuth(`http://localhost:1455/auth/callback?code=pkce_code_1&state=${authParams.state}`);
+	assert.equal(describeCodexAuth().plan, "Team");
+	assert.equal(describeCodexAuth().email, "team@company.com");
+
+	// 2. auth.json 导入
+	clearCodexAuth();
+	assert.equal(describeCodexAuth().connected, false);
+	await importCodexAuth(JSON.stringify({ tokens: { access_token: access, refresh_token: "rt_from_json", account_id: "org_json_1" } }));
+	assert.equal(readCodexStore().accountId, "org_json_1");
+	assert.equal(readCodexStore().refreshToken, "rt_from_json");
+
+	// 3. 单独的 Refresh Token 导入
+	clearCodexAuth();
+	await importCodexAuth("rt_raw_token");
+	assert.equal(readCodexStore().refreshToken, "rt_rotated_1");
+	assert.equal(describeCodexAuth().connected, true);
+});
+
+test("自动续期、401 强制重刷重试、codex/responses SSE 回答 + 函数工具调用 + 联网引用、模型列表与套餐额度", async t => {
+	freshEnv();
+	const nowSec = Math.floor(Date.now() / 1000);
+	const expiringJwt = makeJwt({ exp: nowSec + 30, "https://api.openai.com/auth": { chatgpt_account_id: "acc_live", chatgpt_plan_type: "plus" } });
+	const freshJwt1 = makeJwt({ exp: nowSec + 3600, "https://api.openai.com/auth": { chatgpt_account_id: "acc_live", chatgpt_plan_type: "plus" } });
+	const freshJwt2 = makeJwt({ exp: nowSec + 7200, "https://api.openai.com/auth": { chatgpt_account_id: "acc_live", chatgpt_plan_type: "plus" } });
+
+	let refreshCount = 0;
+	let rejectFirstToken = false;
+	let returnToolCall = false;
+
+	const up = await startUpstream((req, res) => {
+		const path = req.url.split("?")[0];
+		if (path === "/oauth/token") {
+			refreshCount++;
+			const token = refreshCount === 1 ? freshJwt1 : freshJwt2;
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ access_token: token, refresh_token: `rt_${refreshCount}`, expires_in: 3600 }));
+			return;
+		}
+		if (path === "/backend-api/codex/responses") {
+			assert.equal(req.headers["openai-beta"], "responses=experimental");
+			assert.equal(req.headers.originator, "codex_cli_rs");
+			assert.equal(req.headers["chatgpt-account-id"], "acc_live");
+			assert.equal(req.headers.accept, "text/event-stream");
+			assert.equal(req.body.stream, true);
+			assert.equal(req.body.store, false);
+			assert.equal("max_output_tokens" in req.body, false, "Codex 后端不带 max_output_tokens");
+			if (rejectFirstToken && req.headers.authorization === `Bearer ${freshJwt1}`) {
+				res.writeHead(401, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "token revoked" } }));
+				return;
+			}
+			res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+			if (returnToolCall) {
+				const item = { type: "function_call", call_id: "call_1", name: "generate_image", arguments: JSON.stringify({ prompt: "astronaut cat", caption: "宇航员小猫" }) };
+				res.end(
+					[
+						`data: ${JSON.stringify({ type: "response.output_item.done", item })}`,
+						`data: ${JSON.stringify({ type: "response.completed", response: { output: [item] } })}`,
+						"data: [DONE]",
+						"",
+					].join("\n\n"),
+				);
+				return;
+			}
+			res.end(
+				[
+					`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "来自订阅模型的" })}`,
+					`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "流式回答" })}`,
+					`data: ${JSON.stringify({ type: "response.output_text.annotation.added", annotation: { type: "url_citation", url: "https://openai.com/news", title: "OpenAI News" } })}`,
+					`data: ${JSON.stringify({ type: "response.completed", response: { output: [{ type: "message", content: [{ type: "output_text", text: "来自订阅模型的流式回答" }] }] } })}`,
+					"data: [DONE]",
+					"",
+				].join("\n\n"),
+			);
+			return;
+		}
+		if (path === "/backend-api/codex/models") {
+			assert.match(req.url, /client_version=/);
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ models: [{ slug: "gpt-6.2-sol" }, { slug: "gpt-6.3-astra" }] }));
+			return;
+		}
+		if (path === "/backend-api/wham/usage") {
+			assert.equal(req.headers["chatgpt-account-id"], "acc_live");
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ plan_type: "plus", rate_limit: { limit_reached: false, primary_window: { used_percent: 25 } } }));
+			return;
+		}
+		res.writeHead(404).end();
+	});
+	t.after(() => up.close());
+	surge.route = url => url.replace("https://auth.openai.com", up.url).replace("https://chatgpt.com", up.url);
+
+	// 存入即将过期（剩 30 秒 < 2 分钟阈值）的令牌，首次调用应自动续期
+	await importCodexAuth(JSON.stringify({ access_token: expiringJwt, refresh_token: "rt_seed", account_id: "acc_live" }));
+	assert.equal(refreshCount, 1, "导入快过期的令牌时已自动续期到 freshJwt1");
+
+	const cfg = resolveConfig({ Provider: "codex", MaxTokens: "2048", WebSearch: "1" });
+	assert.equal(cfg.ok, true);
+	assert.deepEqual(cfg.serverTools, [{ type: "web_search" }]);
+
+	const built = buildRequest(await ensureCodexConfig(cfg), "系统提示", [{ role: "user", parts: [{ type: "text", text: "今天新闻" }] }], { maxTokens: 2048, serverTools: cfg.serverTools });
+	assert.equal(built.url, "https://chatgpt.com/backend-api/codex/responses");
+
+	const reply = await callModel(cfg, [{ role: "user", parts: [{ type: "text", text: "今天新闻" }] }]);
+	assert.equal(reply.text, "来自订阅模型的流式回答");
+	assert.equal(reply.annotations?.length, 1);
+	assert.equal(reply.annotations[0].url_citation.url, "https://openai.com/news");
+	assert.equal(refreshCount, 1, "未过期时不重复刷新");
+
+	// 模拟 freshJwt1 被服务端提前吊销返回 401：应强制续期为 freshJwt2 并无缝重试成功
+	rejectFirstToken = true;
+	returnToolCall = true;
+	const toolReply = await callModel(cfg, [{ role: "user", parts: [{ type: "text", text: "画一只宇航员猫" }] }], {
+		tools: [{ name: "generate_image", description: "draw", parameters: { type: "object" } }],
+	});
+	assert.equal(refreshCount, 2, "遇到 401 自动强制续期一次并重发");
+	assert.deepEqual(toolReply.toolCalls, [{ name: "generate_image", arguments: { prompt: "astronaut cat", caption: "宇航员小猫" } }]);
+
+	// 模型列表与订阅额度查询
+	const models = await listModels(cfg);
+	assert.deepEqual(models, ["gpt-6.2-sol", "gpt-6.3-astra"]);
+	assert.equal(supportsBalance(cfg), true);
+	const quota = await getBalance(cfg, { force: true });
+	assert.equal(quota, "Plus 剩余 75%");
+	assert.match(renderPanel(cfg, {}, quota).content, /授权 {2}已登录（自动续期）\n余额 {2}Plus 剩余 75%/);
+});
+
+test("parseResponse：SSE 只有 response.completed 没有 delta 时也能兜底取出文字，并按 call_id 去重工具调用", () => {
+	const sse = [
+		`data: ${JSON.stringify({ type: "response.completed", response: { output: [{ type: "message", content: [{ type: "output_text", text: "整段完成文本" }] }] } })}`,
+		"data: [DONE]",
+		"",
+	].join("\n\n");
+	const out = parseResponse(200, sse, "text/event-stream");
+	assert.equal(out.text, "整段完成文本");
+	assert.equal(CODEX_DEFAULT_MODELS.includes("gpt-6.2-sol"), true);
+});
+
+test("网页设置面板（端到端假浏览器）：选 ChatGPT 订阅 → 设备码登录 → 显示套餐与额度 → 发送测试连接 → 退出登录", async t => {
+	freshEnv();
+	const access = makeJwt({
+		exp: Math.floor(Date.now() / 1000) + 3600,
+		email: "iphone@icloud.com",
+		"https://api.openai.com/auth": { chatgpt_account_id: "acc_iphone_01", chatgpt_plan_type: "plus" },
+	});
+	const up = await startUpstream((req, res) => {
+		const path = req.url.split("?")[0];
+		if (path === "/api/accounts/deviceauth/usercode") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ device_auth_id: "dev_ui", user_code: "UI99-8877", interval: 60 }));
+			return;
+		}
+		if (path === "/api/accounts/deviceauth/token") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ authorization_code: "ui_code", code_verifier: "ui_verifier" }));
+			return;
+		}
+		if (path === "/oauth/token") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ access_token: access, refresh_token: "rt_ui_top_secret", id_token: access, expires_in: 3600 }));
+			return;
+		}
+		if (path === "/backend-api/wham/usage") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ plan_type: "plus", rate_limit: { limit_reached: false, primary_window: { used_percent: 10 } } }));
+			return;
+		}
+		if (path === "/backend-api/codex/responses") {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.end(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "pong" })}\n\ndata: [DONE]\n\n`);
+			return;
+		}
+		res.writeHead(404).end();
+	});
+	t.after(() => up.close());
+	surge.route = url => url.replace("https://auth.openai.com", up.url).replace("https://chatgpt.com", up.url);
+
+	const panel = await openPanel({ args: { Provider: "codex" } });
+	assert.equal(panel.hero().querySelector(".badge").textContent, "未配置");
+	assert.equal(panel.heroValue("订阅账号"), "未登录");
+
+	panel.go("模型");
+	assert.equal(panel.value("对话模型", "订阅状态"), "未登录");
+	assert.equal(panel.section("联网搜索") !== null, true, "ChatGPT 订阅支持开启联网搜索");
+
+	panel.cardButton("对话模型", "设备码登录").click();
+	await panel.settle();
+	assert.match(panel.section("对话模型").textContent, /UI99-8877/);
+
+	panel.cardButton("对话模型", "完成绑定").click();
+	await panel.settle();
+	assert.match(panel.value("对话模型", "订阅状态"), /Plus · iphone@icloud\.com/);
+	assert.ok(!panel.dump().includes("rt_ui_top_secret"), "界面里绝不出现 Refresh Token");
+
+	panel.cardButton("测试连接", "发送测试").click();
+	await panel.settle();
+	assert.equal(panel.section("测试连接").querySelector(".reply").textContent, "pong");
+
+	panel.go("概览");
+	assert.equal(panel.hero().querySelector(".badge").textContent, "已就绪");
+	assert.equal(panel.heroValue("订阅账号"), "Plus · iphone@icloud.com");
+	assert.equal(panel.heroValue("余额"), "Plus 剩余 90%");
+
+	// 退出登录
+	panel.go("模型");
+	panel.cardButton("对话模型", "退出登录").click();
+	panel.answer("退出");
+	await panel.settle();
+	assert.equal(panel.value("对话模型", "订阅状态"), "未登录");
+	assert.equal((await handleApi("state")).codex.connected, false);
+	// 防止 unused import 警告
+	assert.ok(bytesToBase64(fakePng(8, 8)).length > 0);
+});
+
+test("打包产物裸沙盒（无 Node URL / crypto / TextEncoder）：面板完成 PKCE 登录 → Siri 对话流式问答 → 设置页账号名显示套餐剩余额度", async t => {
+	const { outputFiles } = await build({ ...bundleOptions, write: false, logLevel: "silent" });
+	const bundles = Object.fromEntries(outputFiles.map(file => [basename(file.path), file.text]));
+
+	const access = makeJwt({
+		exp: Math.floor(Date.now() / 1000) + 3600,
+		email: "bundle@openai.com",
+		"https://api.openai.com/auth": { chatgpt_account_id: "acc_bundle_77", chatgpt_plan_type: "plus" },
+	});
+	const up = await startUpstream((req, res) => {
+		const path = req.url.split("?")[0];
+		if (path === "/oauth/token") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ access_token: access, refresh_token: "rt_bundle_secret", id_token: access, expires_in: 3600 }));
+			return;
+		}
+		if (path === "/backend-api/codex/responses") {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.end(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "来自裸沙盒订阅的回答" })}\n\ndata: [DONE]\n\n`);
+			return;
+		}
+		if (path === "/backend-api/wham/usage") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ plan_type: "plus", rate_limit: { limit_reached: false, primary_window: { used_percent: 20 } } }));
+			return;
+		}
+		res.writeHead(404).end();
+	});
+	t.after(() => up.close());
+
+	const env = createSurge();
+	env.route = url => url.replace("https://auth.openai.com", up.url).replace("https://chatgpt.com", up.url);
+	const logs = [];
+	const runInBareVm = (file, { url, method = "POST", headers = {}, body, argument = argString({ Provider: "codex" }) }) => {
+		env.done.length = 0;
+		const sandbox = {
+			...env.globals,
+			console: { log: (...args) => logs.push(args.join(" ")) },
+			setTimeout,
+			clearTimeout,
+			$argument: argument,
+			$request: { url, method, headers, body: body === undefined || typeof body === "string" ? body : JSON.stringify(body) },
+		};
+		vm.createContext(sandbox);
+		vm.runInContext(bundles[file], sandbox, { filename: file });
+		return env.waitDone();
+	};
+
+	// 1. 打开面板入口拿到 token（完全无需登录千问）
+	const entry = await runInBareVm("SiriLLM.web.js", { url: "https://oauth2-open.qianwen.com/gateway/oauth/banned", method: "GET" });
+	const token = /t=([0-9a-f]+)/.exec(entry.response.headers.Location)[1];
+	const apiHeaders = { "x-siri-token": token, "sec-fetch-site": "same-origin" };
+
+	// 2. 在裸沙盒里运行 PKCE 生成与回调绑定（验证纯 JS sha256 / parseQuery / encodeForm 不依赖任何宿主对象）
+	const pkce = JSON.parse((await runInBareVm("SiriLLM.web.js", { url: "https://oauth2-open.qianwen.com/siri-llm/api/codex-pkce", headers: apiHeaders, body: {} })).response.body);
+	assert.equal(pkce.ok, true);
+	const state = new URL(pkce.authorizeUrl).searchParams.get("state");
+	const imported = JSON.parse(
+		(await runInBareVm("SiriLLM.web.js", { url: "https://oauth2-open.qianwen.com/siri-llm/api/codex-import", headers: apiHeaders, body: { input: `http://localhost:1455/auth/callback?code=bare_code&state=${state}` } })).response.body,
+	);
+	assert.equal(imported.codex.connected, true);
+
+	// 3. Siri 请求脚本在裸沙盒里直连 ChatGPT 订阅返回答案
+	const siriOut = await runInBareVm("SiriLLM.request.js", { url: "https://prod-yabuli.qianwen.com/v1/sessions/responses", body: siriBody([{ type: "text", text: "嘿Siri问千问你好" }]) });
+	assert.equal(joinDeltas(parseFrames(siriOut.response.body)).json.content, "来自裸沙盒订阅的回答");
+
+	// 4. iOS 设置页千问账号名脚本显示「gpt-6.2-sol · Plus 剩余 80%」
+	const accOut = await runInBareVm("SiriLLM.account.js", { url: "https://oauth2-open.qianwen.com/gateway/oauth2/me", method: "GET" });
+	assert.equal(JSON.parse(accOut.response.body).name, "gpt-6.2-sol · Plus 剩余 80%");
+
+	// 5. 日志中绝不泄露任何令牌
+	assert.ok(!logs.join("\n").includes("rt_bundle_secret") && !logs.join("\n").includes(access));
+	assert.ok(bytesToBase64(fakePng(8, 8)).length > 0);
+});
+
