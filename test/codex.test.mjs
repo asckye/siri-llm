@@ -32,7 +32,7 @@ import { listModels } from "../src/models.mjs";
 import { describeEntry, renderPanel } from "../src/panel.mjs";
 import { parseSiriRequest } from "../src/siri.mjs";
 import { handleApi } from "../src/web-api.mjs";
-import { AGENTS, argString, fakePng, joinDeltas, parseFrames, replyBytes, siriBody, startUpstream, visionBody } from "./helpers.mjs";
+import { AGENTS, argString, composeBody, fakePng, joinDeltas, parseFrames, replyBytes, siriBody, startUpstream, visionBody } from "./helpers.mjs";
 import { openPanel } from "./panel-harness.mjs";
 import { createSurge } from "./surge-env.mjs";
 
@@ -581,5 +581,147 @@ test("多模态识图（Codex + Siri）：parseSiriRequest 兼容多种图片载
 	const savedState = JSON.parse(env.store.get("SiriLLM"));
 	assert.equal(savedState.last.photos, 1);
 	assert.equal(describeEntry(savedState.last).photos, 1);
+});
+
+test("四大功能全链路核验（Codex 打包沙盒）：Siri 对话（过滤 commentary 旁白 + 追问）、写作工具（撰写拆分 + 追问改稿 + 不带模型尾标）、视觉智能（识图 + 追问保留原图）、设置页账号名", async t => {
+	const { outputFiles } = await build({ ...bundleOptions, write: false, logLevel: "silent" });
+	const bundles = Object.fromEntries(outputFiles.map(file => [basename(file.path), file.text]));
+	const access = makeJwt({
+		exp: Math.floor(Date.now() / 1000) + 3600,
+		"https://api.openai.com/auth": { chatgpt_account_id: "acc_all_4", chatgpt_plan_type: "plus" },
+	});
+	const seenInputs = [];
+	let mode = "chat";
+	const up = await startUpstream((req, res) => {
+		const path = req.url.split("?")[0];
+		if (path === "/backend-api/wham/usage") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ plan_type: "plus", rate_limit: { limit_reached: false, primary_window: { used_percent: 15 } } }));
+			return;
+		}
+		if (path === "/backend-api/codex/responses") {
+			seenInputs.push({ instructions: req.body.instructions, input: req.body.input, tools: req.body.tools });
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			if (mode === "chat") {
+				// 模拟 GPT-5.3/5.4/6.2 先发一条 phase:commentary 过渡旁白，再发 phase:final_answer 正式回答，且 response.completed.output 为空数组
+				const commentary = { id: "msg_c", type: "message", role: "assistant", phase: "commentary", content: [{ type: "output_text", text: "我先整理一下思路。" }] };
+				const answer = { id: "msg_f", type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "地球围绕太阳公转。" }] };
+				res.end(
+					[
+						`data: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { id: "msg_c", type: "message", phase: "commentary" } })}`,
+						`data: ${JSON.stringify({ type: "response.output_text.delta", item_id: "msg_c", output_index: 0, delta: "我先整理一下思路。" })}`,
+						`data: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: commentary })}`,
+						`data: ${JSON.stringify({ type: "response.output_item.added", output_index: 1, item: { id: "msg_f", type: "message", phase: "final_answer" } })}`,
+						`data: ${JSON.stringify({ type: "response.output_text.delta", item_id: "msg_f", output_index: 1, delta: "地球围绕太阳公转。" })}`,
+						`data: ${JSON.stringify({ type: "response.output_item.done", output_index: 1, item: answer })}`,
+						`data: ${JSON.stringify({ type: "response.completed", response: { model: "gpt-6.2-sol-2026-12-01", output: [] } })}`,
+						"data: [DONE]",
+						"",
+					].join("\n\n"),
+				);
+				return;
+			}
+			if (mode === "compose") {
+				const composeText = "尊敬的张经理：\n因家中有事，申请明天请假一天。\n@@@\n改成半天假\n语气更委婉一些\n补充交接人说明";
+				res.end(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: composeText })}\n\ndata: [DONE]\n\n`);
+				return;
+			}
+			if (mode === "vision1") {
+				res.end(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "这是一台银色笔记本电脑。\n\n键盘为背光设计。" })}\n\ndata: [DONE]\n\n`);
+				return;
+			}
+			if (mode === "vision2") {
+				res.end(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "大约 14 英寸。" })}\n\ndata: [DONE]\n\n`);
+				return;
+			}
+		}
+		res.writeHead(404).end();
+	});
+	t.after(() => up.close());
+
+	const env = createSurge();
+	env.store.set("SiriLLMCodexAuth", JSON.stringify({ accessToken: access, refreshToken: "rt_all", accountId: "acc_all_4", expiresAt: Date.now() + 3600_000 }));
+	env.route = url => url.replace("https://chatgpt.com", up.url);
+	const execBundle = (file, { url = "https://prod-yabuli.qianwen.com/v1/sessions/responses", method = "POST", headers = {}, body }) => {
+		env.done.length = 0;
+		const sandbox = {
+			...env.globals,
+			console: { log: () => {} },
+			setTimeout,
+			clearTimeout,
+			$argument: argString({ Provider: "codex", ShowModel: "1", WebSearch: "1" }),
+			$request: { url, method, headers, ...(body !== undefined && { body: JSON.stringify(body) }) },
+		};
+		vm.createContext(sandbox);
+		vm.runInContext(bundles[file], sandbox, { filename: file });
+		return env.waitDone();
+	};
+
+	// 1. Siri 对话：过滤掉 commentary 旁白，只朗读/显示 final_answer，并带真实模型尾标
+	mode = "chat";
+	const chatFrames = parseFrames((await execBundle("SiriLLM.request.js", { headers: { "user-agent": AGENTS.chat }, body: siriBody([{ type: "text", text: "问千问地球怎么转" }]) })).response.body);
+	assert.equal(joinDeltas(chatFrames).json.content, "地球围绕太阳公转。\n\n[gpt-6.2-sol-2026-12-01]");
+	assert.deepEqual(seenInputs[0].tools, [{ type: "web_search" }], "Siri 对话开启联网搜索时带 web_search");
+
+	// 2. 写作工具（撰写）：返回 {body, refinements}，不带联网工具，且绝不把 [模型名] 混进正文；追问时还原前文
+	mode = "compose";
+	const compFrames = parseFrames((await execBundle("SiriLLM.request.js", { headers: { "user-agent": AGENTS.compose }, body: composeBody([{ type: "text", text: "写一张请假条" }]) })).response.body);
+	const compJson = joinDeltas(compFrames).json;
+	assert.deepEqual(compJson, {
+		body: "尊敬的张经理：\n因家中有事，申请明天请假一天。",
+		refinements: ["改成半天假", "语气更委婉一些", "补充交接人说明"],
+	});
+	assert.equal(seenInputs[1].tools, undefined, "写作工具不带联网搜索工具");
+
+	// 写作工具点修改建议追问（客户端把上一轮 JSON 原样带回）
+	await execBundle("SiriLLM.request.js", {
+		headers: { "user-agent": AGENTS.compose },
+		body: composeBody([], {
+			input: [
+				{ type: "message", message: { role: "user", content: [{ type: "text", text: "写一张请假条" }] } },
+				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: JSON.stringify(compJson) }] } },
+				{ type: "message", message: { role: "user", content: [{ type: "text", text: "改成半天假" }] } },
+			],
+		}),
+	});
+	assert.deepEqual(seenInputs[2].input[1], {
+		type: "message",
+		role: "assistant",
+		content: [{ type: "output_text", text: "尊敬的张经理：\n因家中有事，申请明天请假一天。" }],
+	});
+
+	// 3. 视觉智能：首次识图（结束 model 为 qwenapp-apple-vqa-siri）+ 按会话号追问（自动带回本地保存的照片）
+	mode = "vision1";
+	const v1Frames = parseFrames(
+		(await execBundle("SiriLLM.request.js", { headers: { "user-agent": AGENTS.vision }, body: visionBody([{ type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJDRA==" } }]) })).response.body,
+	);
+	const vSessionId = v1Frames.find(f => f.event === "session.created").data["session.created"].id;
+	assert.equal(v1Frames.at(-1).data["session.response.done"].model, "qwenapp-apple-vqa-siri");
+	assert.equal(joinDeltas(v1Frames).json.summary, "这是一台银色笔记本电脑");
+	assert.match(seenInputs[3].instructions, /ChatGPT 订阅（gpt-6\.2-sol）/);
+
+	mode = "vision2";
+	const v2Frames = parseFrames(
+		(
+			await execBundle("SiriLLM.request.js", {
+				url: `https://prod-yabuli.qianwen.com/v1/sessions/${vSessionId}/responses`,
+				headers: { "user-agent": AGENTS.vision },
+				body: visionBody([{ type: "text", text: "屏幕多大" }]),
+			})
+		).response.body,
+	);
+	assert.equal(joinDeltas(v2Frames).json.content, "大约 14 英寸。\n\n[gpt-6.2-sol]");
+	assert.equal(seenInputs[4].input[0].content[0].type, "input_image", "视觉智能追问时原图从本地会话恢复");
+	assert.equal(seenInputs[4].input[1].role, "assistant");
+	assert.deepEqual(seenInputs[4].input[2].content, [{ type: "input_text", text: "屏幕多大" }]);
+
+	// 4. 设置页账号名：返回 {id, name}，显示模型名与套餐剩余百分比
+	const meJwt = makeJwt({ sub: "apple_cn_user_88" });
+	const accRes = await execBundle("SiriLLM.account.js", {
+		url: "https://oauth2-open.qianwen.com/gateway/oauth2/me",
+		method: "GET",
+		headers: { Authorization: `Bearer ${meJwt}` },
+	});
+	assert.deepEqual(JSON.parse(accRes.response.body), { id: "apple_cn_user_88", name: "gpt-6.2-sol · Plus 剩余 85%" });
 });
 

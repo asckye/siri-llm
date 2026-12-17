@@ -302,8 +302,10 @@ function toolArguments(raw) {
  * @returns {{text:string,toolCalls:{name:string,arguments:object}[]}} 回答文本与工具调用
  */
 function extractResponses(json) {
-	const parts = json.output
-		.filter(item => item.type === "message")
+	const messages = json.output.filter(item => item.type === "message");
+	const finals = messages.filter(item => item.phase === "final_answer");
+	const nonCommentary = finals.length > 0 ? finals : messages.filter(item => item.phase !== "commentary");
+	const parts = (nonCommentary.length > 0 ? nonCommentary : messages)
 		.flatMap(item => (typeof item.content === "string" ? [{ type: "output_text", text: item.content }] : Array.isArray(item.content) ? item.content : []));
 	const text = parts
 		.filter(part => part.type === "output_text" || part.type === "text")
@@ -446,8 +448,14 @@ function parseReplyBody(body, status, contentType) {
 		const seen = new Set();
 		const toolCalls = [];
 		const seenCalls = new Set();
+		const commentaryIds = new Set();
+		const commentaryIdx = new Set();
+		const doneItems = [];
+		let completedItems = [];
 		let completedText = "";
 		let servedModel = "";
+		const allDeltas = [];
+		const answerDeltas = [];
 		const pushCall = item => {
 			if (item?.type !== "function_call" || !item.name) return;
 			const id = item.call_id || item.id || `${item.name}:${item.arguments ?? ""}`;
@@ -455,24 +463,47 @@ function parseReplyBody(body, status, contentType) {
 			seenCalls.add(id);
 			toolCalls.push({ name: item.name, arguments: toolArguments(item.arguments) });
 		};
-		const text = body
+		for (const data of body
 			.split(/\r?\n\r?\n/)
 			.flatMap(block => block.split(/\r?\n/).filter(line => line.startsWith("data:")))
 			.map(line => line.slice(5).trim())
-			.filter(data => data && data !== "[DONE]")
-			.map(data => {
-				const chunk = JSON.parse(data);
-				extractAnnotations(chunk, annotations, seen);
-				servedModel = extractServedModel(chunk) || servedModel;
-				if (chunk?.type === "response.output_item.done") pushCall(chunk.item);
-				if ((chunk?.type === "response.completed" || chunk?.type === "response.done") && Array.isArray(chunk.response?.output)) {
-					for (const item of chunk.response.output) pushCall(item);
-					completedText = extractResponses(chunk.response).text || completedText;
+			.filter(line => line && line !== "[DONE]")) {
+			const chunk = JSON.parse(data);
+			extractAnnotations(chunk, annotations, seen);
+			servedModel = extractServedModel(chunk) || servedModel;
+			if (chunk?.type === "response.output_item.added" && chunk.item?.phase === "commentary") {
+				if (chunk.item.id) commentaryIds.add(chunk.item.id);
+				if (typeof chunk.output_index === "number") commentaryIdx.add(chunk.output_index);
+			}
+			if (chunk?.type === "response.output_item.done") {
+				pushCall(chunk.item);
+				if (chunk.item?.type === "message") {
+					doneItems.push(chunk.item);
+					if (chunk.item.phase === "commentary") {
+						if (chunk.item.id) commentaryIds.add(chunk.item.id);
+						if (typeof chunk.output_index === "number") commentaryIdx.add(chunk.output_index);
+					}
 				}
-				return extractAnswer(chunk).text;
-			})
-			.join("");
-		return { text: text || completedText, toolCalls, ...(annotations.length > 0 && { annotations }), ...(servedModel && { servedModel }) };
+			}
+			if ((chunk?.type === "response.completed" || chunk?.type === "response.done") && Array.isArray(chunk.response?.output)) {
+				for (const item of chunk.response.output) pushCall(item);
+				if (chunk.response.output.length > 0) completedItems = chunk.response.output;
+				completedText = extractResponses(chunk.response).text || completedText;
+			}
+			const piece = extractAnswer(chunk).text;
+			if (piece) {
+				allDeltas.push(piece);
+				const isCommentary =
+					chunk?.type === "response.output_text.delta" &&
+					((chunk.item_id && commentaryIds.has(chunk.item_id)) || (typeof chunk.output_index === "number" && commentaryIdx.has(chunk.output_index)));
+				if (!isCommentary) answerDeltas.push(piece);
+			}
+		}
+		const finalItems = completedItems.length > 0 ? completedItems : doneItems;
+		const phasedText = finalItems.some(item => item?.phase === "final_answer" || item?.phase === "commentary") ? extractResponses({ output: finalItems }).text : "";
+		if (!completedText && doneItems.length > 0) completedText = extractResponses({ output: doneItems }).text;
+		const text = phasedText || answerDeltas.join("") || allDeltas.join("") || completedText;
+		return { text, toolCalls, ...(annotations.length > 0 && { annotations }), ...(servedModel && { servedModel }) };
 	}
 	let json;
 	try {

@@ -252,7 +252,7 @@ export function resolveConfig(args) {
 		policy: text("Policy") || undefined,
 		system: text("SystemPrompt") || `${defaultSystemPrompt(image?.ok === true)}${identity}`,
 		composePrompt: text("ComposePrompt") || DEFAULT_COMPOSE_PROMPT,
-		visionPrompt: text("VisionPrompt") || DEFAULT_VISION_PROMPT,
+		visionPrompt: text("VisionPrompt") || `${DEFAULT_VISION_PROMPT}${identity}`,
 		image,
 		accountText: text("AccountText") || DEFAULT_ACCOUNT_TEXT,
 		showModel,

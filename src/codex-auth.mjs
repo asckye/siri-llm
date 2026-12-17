@@ -675,7 +675,7 @@ export async function ensureCodexConfig(cfg, { force = false, timeout = 15, now 
 			...cfg,
 			key: current.accessToken,
 			accountId: current.accountId || cfg.accountId || "",
-			headers: { ...codexHeaders(current.accountId || cfg.accountId), ...cfg.headers },
+			headers: { ...cfg.headers, ...codexHeaders(current.accountId || cfg.accountId) },
 		};
 	}
 
@@ -685,7 +685,7 @@ export async function ensureCodexConfig(cfg, { force = false, timeout = 15, now 
 				...cfg,
 				key: current.accessToken,
 				accountId: current.accountId || cfg.accountId || "",
-				headers: { ...codexHeaders(current.accountId || cfg.accountId), ...cfg.headers },
+				headers: { ...cfg.headers, ...codexHeaders(current.accountId || cfg.accountId) },
 			};
 		}
 		throw new Error("ChatGPT 订阅令牌已过期且没有 Refresh Token，请打开设置面板重新登录。");
@@ -709,6 +709,6 @@ export async function ensureCodexConfig(cfg, { force = false, timeout = 15, now 
 		...cfg,
 		key: saved.accessToken,
 		accountId: saved.accountId || cfg.accountId || "",
-		headers: { ...codexHeaders(saved.accountId || cfg.accountId), ...cfg.headers },
+		headers: { ...cfg.headers, ...codexHeaders(saved.accountId || cfg.accountId) },
 	};
 }
