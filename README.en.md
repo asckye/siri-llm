@@ -35,25 +35,25 @@ Enable MITM and trust the certificate first, then install for your tool.
 
 ### Surge/Egern Module
 
-https://raw.githubusercontent.com/SirilLM/siri-llm/main/Siri.LLM.sgmodule
+https://raw.githubusercontent.com/asckye/siri-llm/main/Siri.LLM.sgmodule
 
 ### Loon Plugin
 
-https://raw.githubusercontent.com/SirilLM/siri-llm/main/Siri.LLM.lpx
+https://raw.githubusercontent.com/asckye/siri-llm/main/Siri.LLM.lpx
 
 ### Quantumult X Remote Rewrite
 
-https://raw.githubusercontent.com/SirilLM/siri-llm/main/Siri.LLM.quanx.conf
+https://raw.githubusercontent.com/asckye/siri-llm/main/Siri.LLM.quanx.conf
 
 ### Stash Override
 
-https://raw.githubusercontent.com/SirilLM/siri-llm/main/Siri.LLM.stoverride
+https://raw.githubusercontent.com/asckye/siri-llm/main/Siri.LLM.stoverride
 
 Override arguments require Stash 5.0 or later.
 
 ### Shadowrocket Module
 
-https://raw.githubusercontent.com/SirilLM/siri-llm/main/Siri.LLM.shadowrocket.sgmodule
+https://raw.githubusercontent.com/asckye/siri-llm/main/Siri.LLM.shadowrocket.sgmodule
 
 Scripts use the WebView engine, requiring Shadowrocket 2.2.78 or later.
 
